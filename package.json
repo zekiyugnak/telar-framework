@@ -4,7 +4,9 @@
   "private": true,
   "description": "Native Codex and Gemini orchestration for Telar on Pi",
   "license": "MIT",
-  "keywords": ["pi-package"],
+  "keywords": [
+    "pi-package"
+  ],
   "files": [
     "pi/*.ts",
     "scripts/tl-telar-prime.sh",
@@ -28,7 +30,9 @@
     "@earendil-works/pi-coding-agent": "*"
   },
   "pi": {
-    "extensions": ["./pi/index.ts"],
+    "extensions": [
+      "./pi/index.ts"
+    ],
     "skills": [],
     "prompts": [],
     "themes": []
