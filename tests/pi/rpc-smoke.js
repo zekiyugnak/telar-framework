@@ -37,12 +37,12 @@ test('Pi loads Telar commands and only runs native model workflows', { timeout: 
         const input = JSON.parse(context.messages[0].content);
         const stage = /^Telar orchestration: (\u005cw+)\./.exec(context.systemPrompt)?.[1];
         if (stage) {
-          appendFileSync(${JSON.stringify(stages)}, JSON.stringify({ stage, provider: model.provider, id: input.unit?.id }) + '\\n');
+          appendFileSync(${JSON.stringify(stages)}, JSON.stringify({ stage, provider: model.provider, id: input.unit?.id, dependencies: input.dependencyFiles }) + '\\n');
           const unit = (id, file, deps) => ({ id, title: id, spec: 'Write the scoped text', file_scope: [file], deps,
             data_contracts: ['Text file'], edge_cases: ['Missing file'], test_plan: ['Use the supplied test command'], risk_tier: 'standard' });
           const value = stage === 'draft' ? { design: 'Write and validate two text files in dependency order.', units: [unit('WU-002', 'b.txt', ['WU-001']), unit('WU-001', 'a.txt', [])] }
             : stage === 'implement' ? { changes: [{ path: input.unit.file_scope[0], content: input.unit.id + '\\n' }] }
-            : { verdict: 'PASS', blockers: [] };
+            : { verdict: 'PASS', blockers: [], ...(input.candidate ? { candidate: input.candidate } : {}) };
           return { stopReason: 'stop', content: [{ type: 'text', text: JSON.stringify(value) }] };
         }
         const role = /reviewer must be ([a-z-]+)/.exec(context.systemPrompt)[1];
@@ -169,7 +169,13 @@ test('Pi loads Telar commands and only runs native model workflows', { timeout: 
     assert.match(truncated.notifications.at(-1).message, /FAIL \(iteration 3 of 3\)/);
     assert.match(truncated.notifications.at(-1).message, /Escalate/);
 
-    const testArgv = JSON.stringify(['node', '-e', "if (!require('fs').existsSync('allow-tests')) process.exit(1)"]);
+    writeFileSync(join(project, '.gitignore'), '.tl-telar/\n');
+    mkdirSync(join(project, 'tests'));
+    writeFileSync(join(project, 'tests', 'fixture.test.js'), "require('node:test')('work unit A exists', () => require('node:assert/strict').match(require('node:fs').readFileSync('a.txt','utf8'), /WU-001/));\n");
+    writeFileSync(join(project, '.tl-telar', 'verification.json'), JSON.stringify({ criteria: [
+      { id: 'fixture-a', requirementId: 'a', method: 'command', environment: 'fixture', runnerId: 'node-test', expected: 'A exists', files: ['tests/fixture.test.js'] },
+    ] }));
+    const testArgv = JSON.stringify(['node', '-e', "if (!require('fs').existsSync('allow-tests')) process.exit(1); if (require('fs').existsSync('modify-unrelated')) require('fs').writeFileSync('unrelated.txt','unexpected')"]);
     const started = await prompt('/telar-orchestrate Create A, then B, with validation between them.', testArgv);
     assert.match(started.notifications.at(-1).message, /Paused.*validation/i);
     assert.equal(readFileSync(join(project, 'a.txt'), 'utf8'), 'WU-001\n');
@@ -177,14 +183,23 @@ test('Pi loads Telar commands and only runs native model workflows', { timeout: 
     assert.ok(!existsSync(join(project, '.tl-telar/context/orchestration-lock.json')));
     assert.match((await prompt('/telar-status')).notifications.at(-1).message, /Pi run: VALIDATE · 0\/2 complete/);
     writeFileSync(join(project, 'allow-tests'), '');
+    writeFileSync(join(project, 'modify-unrelated'), '');
+    const sideEffect = await prompt('/telar-resume');
+    assert.match(sideEffect.notifications.at(-1).message, /validation modified.*unrelated.txt/i);
+    assert.ok(!existsSync(join(project, 'b.txt')));
+    rmSync(join(project, 'modify-unrelated'));
+    rmSync(join(project, 'unrelated.txt'));
     const resumed = await prompt('/telar-resume');
     assert.match(resumed.notifications.at(-1).message, /COMMIT-READY/);
     assert.equal(readFileSync(join(project, 'b.txt'), 'utf8'), 'WU-002\n');
     assert.match(readFileSync(join(project, '.tl-telar/plans/active-plan.md'), 'utf8'), /status: completed/);
+    const saved = JSON.parse(readFileSync(join(project, '.tl-telar/context/pi-orchestration.json'), 'utf8'));
+    assert.deepEqual(saved.run.verification.attempts.map(entry => entry.status), ['PASS', 'PASS', 'PASS']);
     assert.equal(execFileSync('git', ['status', '--porcelain'], { cwd: project, encoding: 'utf8' }).split('\n').filter(line => line && !line.startsWith('??')).length, 0);
     const phases = readFileSync(stages, 'utf8').trim().split('\n').map(line => JSON.parse(line));
     assert.equal(phases.filter(entry => entry.stage === 'design').length, 6);
-    assert.deepEqual(phases.filter(entry => entry.stage === 'implement').map(entry => entry.id), ['WU-001', 'WU-002']);
+    assert.deepEqual(phases.filter(entry => entry.stage === 'implement').map(entry => [entry.id, entry.dependencies]),
+      [['WU-001', {}], ['WU-002', { 'a.txt': 'WU-001\n' }]]);
     assert.deepEqual(phases.filter(entry => entry.stage === 'review').map(entry => [entry.id, entry.provider]),
       [['WU-001', 'google'], ['WU-002', 'google']]);
     assert.deepEqual(phases.filter(entry => entry.stage === 'final').map(entry => entry.provider).sort(), ['google', 'openai-codex']);

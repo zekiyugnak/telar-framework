@@ -11,6 +11,7 @@ export type Plan = { design: string; units: Unit[] };
 export type RunState = {
   request: string; plan: Plan; phase: 'design' | 'plan' | 'approve' | 'implement' | 'validate' | 'review' | 'final' | 'complete';
   completed: string[]; current?: string; testArgv: string[]; primary: string; counterpart: string;
+  verification?: { contractId: string; pendingCandidate?: string; attempts: { candidate: string; status: 'PASS' | 'FAIL' | 'BLOCKED'; attemptId?: string }[] };
 };
 export const maxFileBytes = 24 * 1024;
 
@@ -78,6 +79,13 @@ export function parseState(value: unknown): RunState {
     throw new Error('Invalid Pi orchestration checkpoint.');
   }
   const state = { ...value, plan: parsePlan(value.plan) } as RunState;
+  if (state.verification !== undefined && (!state.verification || !/^sha256:[a-f0-9]{64}$/.test(state.verification.contractId)
+    || (state.verification.pendingCandidate !== undefined && (typeof state.verification.pendingCandidate !== 'string'
+      || !/^sha256:[a-f0-9]{64}$/.test(state.verification.pendingCandidate)))
+    || !Array.isArray(state.verification.attempts) || state.verification.attempts.length > 32 || state.verification.attempts.some(a =>
+      !a || !/^sha256:[a-f0-9]{64}$/.test(a.candidate) || !['PASS', 'FAIL', 'BLOCKED'].includes(a.status)))) {
+    throw new Error('Invalid workflow verification checkpoint.');
+  }
   const byId = new Map(state.plan.units.map(u => [u.id, u]));
   const seen = new Set<string>();
   for (const id of state.completed) {

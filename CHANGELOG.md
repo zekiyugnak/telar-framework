@@ -12,7 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Native Pi package with `/telar-orchestrate`, `/telar-resume`, `/telar-review-plan`, `/telar-status`, `/telar-prime`, and `/telar-okf`.
 - Pi orchestration uses native Codex and Gemini for design, planning, scoped implementation, and independent review. Work units run sequentially, and failed gates can resume from a local checkpoint. Telar does not stage, commit, or push.
-- Shared verification-evidence evaluator for the workflow revision. It checks attempt, candidate, approved contract and artifact bindings; host orchestration does not yet enforce this new contract.
+- Shared verification contract and executable runner for Node tests and observed Playwright interactions on approved disposable fixtures. Pi enforces an opted-in contract during validation and final acceptance; Claude Code and Codex expose the same verifier through their orchestration instructions. Pi checks checkout identity before accepting review and rejects tracked or non-ignored private checkpoints.
 
 ### Changed
 

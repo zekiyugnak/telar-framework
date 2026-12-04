@@ -31,6 +31,10 @@ Sets the orchestrated-mode trigger and loads `skills/orchestration/recovery`. Th
 - You're returning to a project after a break and want to pick up where you left off.
 - SessionStart hook told you there's an in-progress plan.
 
+## Resume a declared verification contract
+
+Retain the originally approved `.tl-telar/verification.json` digest and confirm it via the installed verifier. If the candidate changed, rerun mandatory proofs before review. If the digest changed, require a fresh plan approval. For an interrupted browser action, stop until the user has inspected and reset the approved disposable fixture; do not automatically replay mutations. Missing state, approval or runner is `BLOCKED`.
+
 ## When NOT to use
 
 - You don't have an in-progress plan. (Recovery will tell you and exit.)

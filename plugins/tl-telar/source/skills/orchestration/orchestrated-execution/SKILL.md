@@ -91,6 +91,8 @@ The implementer reports back. Status DONE → Phase 2. Status BLOCKED → escala
 
 The orchestrator agent itself runs validation commands. It does NOT ask the implementer "did the tests pass?" — that violates the doctrine.
 
+**Declared verification contract (Claude Code and Codex entry path).** If the plan requires interactive E2E or the project declares `.tl-telar/verification.json`, load `interactive-e2e-verification` and require the reviewed contract. From the Git root invoke `node "$PLUGIN_ROOT/scripts/tl-telar-verify-workflow.js" describe .tl-telar/verification.json` before implementation and obtain human approval for its configuration and digest. At VALIDATE and again on the final candidate run the same script with `run .tl-telar/verification.json <approved-digest>`. A missing contract, runner, approval, nonzero exit, or incomplete result blocks the declared proof; do not use old assertions or a manual PASS. Keep the returned candidate with the validation result; rerun if it is not the final reviewed candidate. This script does not replace review and the instruction-driven hosts do not yet enforce transitions independently of this playbook.
+
 **Command execution model (no eval).** Quality-gate commands come from `.tl-telar-thresholds.json`, which lives in the consumer repo and may be edited by anyone with commit access. Treating those commands as shell strings to `eval` would be both a command-injection vector and an accidental-destructive-command vector. Instead:
 
 1. **Read `.tl-telar-thresholds.json`** from consumer repo root (orchestrator wrote a safe no-op default at boot if absent — see boot probe).

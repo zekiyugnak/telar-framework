@@ -54,6 +54,13 @@ jobs:
           tar -xzf "$package_dir/$archive" -C "$package_dir"
           TELAR_PACKAGE_ROOT="$package_dir/package" node tests/pi/rpc-smoke.js
           bash tests/pi/dispatch-policy.sh
+      - name: Run browser acceptance against a disposable fixture
+        run: |
+          browser_dir=$(mktemp -d)
+          trap 'rm -rf "$browser_dir"' EXIT
+          npm install --prefix "$browser_dir" --no-audit --no-fund --ignore-scripts playwright@1.61.1
+          "$browser_dir/node_modules/.bin/playwright" install --with-deps chromium
+          TELAR_PLAYWRIGHT_MODULE="$browser_dir/node_modules/playwright" node --test tests/workflow/browser-proof.test.js
 
   validate:
     name: Validate agents, skills, blueprints

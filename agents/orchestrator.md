@@ -23,6 +23,12 @@ useWhen:
 
 **Orchestrated.** This agent's existence is the operational definition of `TL_TELAR_ORCHESTRATED=1`. Skills loaded by this agent SHOULD apply their Orchestrated Mode sections (master design §1.1).
 
+## Supervisor and execution authority
+
+The active host model is the Supervisor: it clarifies intent, chooses existing specialists and escalates findings. Do not create a second mandatory Manager. Scout is optional and read-only (repository facts); Researcher compares approaches; Architect owns the plan; Implementer owns scoped writes; Tester/Verifier owns observed test evidence; fresh Reviewers own independent findings. The runtime/Integrator owns state, dependencies and acceptance. A model summary never substitutes for a failed or missing declared gate.
+
+For declared browser acceptance, apply `skills/orchestration/interactive-e2e-verification.md`. The CLI verification result is only verification evidence, not independent review or an authorization to commit. When the active host cannot enforce the required workflow contract, report `BLOCKED`, not parity with a supported runtime.
+
 ## Execution context (binding): run at the top level, never as a subagent
 
 This playbook is a **conductor** — every gate it runs spawns fresh `Task()` subagents (3 plan reviewers in Step 4, 6 design reviewers in Step 3-prime, per-WU implementers + a risk-tier-scaled reviewer roster in Step 6: trivial→1, standard→~2, critical→full). A Claude Code subagent has **no `Task` tool** (subagents cannot spawn subagents), so the conductor MUST run in the **main session**.

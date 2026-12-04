@@ -55,11 +55,12 @@ function canonicalOrigin(value) {
 function verificationContractId(criteria) {
   if (!Array.isArray(criteria) || !criteria.length || Array.from(criteria).some(c => !isRecord(c) || !isId(c.id)
     || !isId(c.requirementId) || !isId(c.environment) || !isId(c.runnerId) || !hasText(c.expected) || !METHODS.has(c.method)
+    || (c.runnerConfigDigest !== undefined && (typeof c.runnerConfigDigest !== 'string' || !DIGEST.test(c.runnerConfigDigest)))
     || (c.method !== 'command' && !canonicalOrigin(c.origin))) || new Set(criteria.map(c => c.id)).size !== criteria.length) {
     throw new Error('Invalid verification contract.');
   }
   const stable = criteria.map(c => [c.id, c.requirementId, c.method, c.environment, c.runnerId, c.expected,
-    c.method === 'command' ? null : c.origin]);
+    c.method === 'command' ? null : c.origin, c.runnerConfigDigest ?? null]);
   stable.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
   return digest(JSON.stringify([1, stable]));
 }

@@ -1,6 +1,6 @@
 # Workflow v2 evidence contract
 
-This is the shared acceptance boundary for the next workflow revision. The current Claude Code, Codex and Pi workflows do not yet call it. Passing the shared evaluator is not a substitute for an installed-host test.
+This is the shared acceptance boundary for declared verification. Pi enforces `.tl-telar/verification.json` when approved at the start of an orchestrated run. Claude Code and Codex use the same executable from the orchestration skill; their controller remains instruction-driven. The verifier does not claim independent code review or grant COMMIT-READY.
 
 ## Responsibilities
 
@@ -25,3 +25,18 @@ The adapter must retain the approved contract ID and candidate digest outside mo
 - `FAIL` blocks completion. Missing, stale, unavailable, incomplete or conflicting current evidence cannot produce `PASS`. A repair creates a new attempt after checkpointing the previous result; never silently discard failures from the active attempt.
 
 An adapter must fail closed when it cannot provide this evidence. Preserve the legacy workflow separately; a skill description or model-generated JSON alone cannot claim workflow v2 parity.
+
+## Runner setup
+
+At the Git root, write the approved proof configuration to `.tl-telar/verification.json`. A candidate can be displayed via `node <Telar scripts path>/tl-telar-verify-workflow.js candidate`. `describe .tl-telar/verification.json` returns the contract digest to review, and `run .tl-telar/verification.json <approved-digest>` executes the proof. Pi asks for the digest approval and pins it in its checkpoint. Keep `.tl-telar/` ignored; never stage the checkpoint containing source snapshots.
+
+```json
+{
+  "criteria": [
+    {"id":"save-ci","requirementId":"save","method":"command","environment":"test","runnerId":"node-test","expected":"Save regression passes","files":["tests/save.test.js"]},
+    {"id":"save-live","requirementId":"save","method":"interactive-browser","environment":"fixture","runnerId":"playwright-live","expected":"Saved profile persists","origin":"http://127.0.0.1:4173","url":"http://127.0.0.1:4173/profile","steps":[{"action":"fill","label":"Name","value":"Taylor"},{"action":"click","role":"button","name":"Save"},{"action":"reload"},{"action":"expectText","text":"Saved: Taylor"}]}
+  ]
+}
+```
+
+The initial adapter supports Node's test runner and a user-approved, disposable loopback browser fixture with project-installed Playwright/Chromium. It does not start a server: the fixture launcher must serve the actual candidate and set `X-Telar-Candidate`. The header is a fixture contract, not remote deployment attestation. No production targets, arbitrary browser code, external model CLIs or credential reuse. This is a bounded scripted browser run, not yet a native-model browser exploration loop.

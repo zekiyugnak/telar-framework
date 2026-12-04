@@ -10,12 +10,18 @@
     "scripts/tl-telar-prime.sh",
     "scripts/tl-telar-orchestration-lock.sh",
     "scripts/tl-telar-wu-scheduler.js",
+    "scripts/tl-telar-workflow-state.js",
+    "scripts/tl-telar-verification-evidence.js",
+    "scripts/tl-telar-browser-proof.js",
+    "scripts/tl-telar-verify-workflow.js",
+    "skills/orchestration/interactive-e2e-verification.md",
     "scripts/tl-telar-reviewer-roster.js",
     "skills/okf-knowledge-authoring.md",
     "skills/orchestration/plan-review-gate/references/reviewer-prompts.md",
     "skills/orchestration/plan-review-gate/references/verdict-schema.md",
     "resources/rubrics/orchestration/*.md",
-    "docs/pi.md"
+    "docs/pi.md",
+    "docs/workflow-v2-evidence.md"
   ],
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*"
