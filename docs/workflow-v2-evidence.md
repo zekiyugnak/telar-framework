@@ -1,6 +1,6 @@
 # Workflow v2 evidence contract
 
-This is the shared acceptance boundary for declared verification. Pi enforces `.tl-telar/verification.json` when approved at the start of an orchestrated run. Claude Code and Codex use the same executable from the orchestration skill; their controller remains instruction-driven. The verifier does not claim independent code review or grant COMMIT-READY.
+This is the shared acceptance boundary for declared verification. Pi enforces `.tl-telar/verification.json` when approved at the start of an orchestrated run. Claude Code and Codex call `run-record` at validation and `check-record` after review to consume candidate-bound runtime state. Their model-driven controllers must invoke those checks. The verifier does not replace independent code review or grant COMMIT-READY.
 
 ## Responsibilities
 
@@ -39,4 +39,6 @@ At the Git root, write the approved proof configuration to `.tl-telar/verificati
 }
 ```
 
-The initial adapter supports Node's test runner and a user-approved, disposable loopback browser fixture with project-installed Playwright/Chromium. It does not start a server: the fixture launcher must serve the actual candidate and set `X-Telar-Candidate`. The header is a fixture contract, not remote deployment attestation. No production targets, arbitrary browser code, external model CLIs or credential reuse. This is a bounded scripted browser run, not yet a native-model browser exploration loop.
+The initial adapter supports Node's test runner and a user-approved, disposable loopback browser fixture with project-installed Playwright/Chromium. It does not start a server: the fixture launcher must serve the actual candidate and set `X-Telar-Candidate`. The header is a fixture contract, not remote deployment attestation. No production targets, arbitrary browser code, external model CLIs or credential reuse. Browser criteria may include `"driver":"native-guided"` on Pi. A fresh native verifier from the opposite family sees a bounded visible-page observation and selects one of the approved actions; it cannot invent actions, supply fill values, skip the final assertion, or award itself PASS. Without a native driver the same contract is blocked. Use the default `declared` driver for a portable scripted run across all three hosts.
+
+For host integration, `run-record <contract.json> <approved-digest> <WU-001|final>` executes and stores the attempt; `check-record` with the same arguments refuses stale or missing evidence. The journal must be ignored and untracked. If a process dies during browser execution, verify that it stopped and reset the approved fixture before manually clearing its `active.lock`. The journal is not an isolation boundary against an actor with unrestricted access to the checkout.

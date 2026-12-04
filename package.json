@@ -14,6 +14,7 @@
     "scripts/tl-telar-verification-evidence.js",
     "scripts/tl-telar-browser-proof.js",
     "scripts/tl-telar-verify-workflow.js",
+    "scripts/tl-telar-verification-journal.js",
     "skills/orchestration/interactive-e2e-verification.md",
     "scripts/tl-telar-reviewer-roster.js",
     "skills/okf-knowledge-authoring.md",

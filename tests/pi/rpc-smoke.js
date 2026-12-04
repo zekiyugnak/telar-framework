@@ -2,7 +2,8 @@ const assert = require('node:assert/strict');
 const { spawn, execFileSync } = require('node:child_process');
 const { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } = require('node:fs');
 const { once } = require('node:events');
-const { tmpdir } = require('node:os');
+const { tmpdir, homedir } = require('node:os');
+const { createServer } = require('node:http');
 const { join, resolve } = require('node:path');
 const { createInterface } = require('node:readline');
 const { test } = require('node:test');
@@ -27,6 +28,7 @@ test('Pi loads Telar commands and only runs native model workflows', { timeout: 
   const capture = join(temp, 'capture.ts');
   const calls = join(temp, 'review-calls.jsonl');
   const stages = join(temp, 'orchestration-calls.jsonl');
+  let browserFixture;
   writeFileSync(capture, `import { appendFileSync } from 'node:fs';
   export default function (pi) {
     pi.on('session_start', (_event, ctx) => {
@@ -37,10 +39,11 @@ test('Pi loads Telar commands and only runs native model workflows', { timeout: 
         const input = JSON.parse(context.messages[0].content);
         const stage = /^Telar orchestration: (\u005cw+)\./.exec(context.systemPrompt)?.[1];
         if (stage) {
-          appendFileSync(${JSON.stringify(stages)}, JSON.stringify({ stage, provider: model.provider, id: input.unit?.id, dependencies: input.dependencyFiles }) + '\\n');
+          appendFileSync(${JSON.stringify(stages)}, JSON.stringify({ stage, provider: model.provider, id: input.unit?.id, dependencies: input.dependencyFiles, observedSaved: input.visibleText?.includes('Saved'), hasDiscovery: Boolean(input.discovered?.['README.md']?.includes('Fixture project conventions')) }) + '\\n');
           const unit = (id, file, deps) => ({ id, title: id, spec: 'Write the scoped text', file_scope: [file], deps,
             data_contracts: ['Text file'], edge_cases: ['Missing file'], test_plan: ['Use the supplied test command'], risk_tier: 'standard' });
-          const value = stage === 'draft' ? { design: 'Write and validate two text files in dependency order.', units: [unit('WU-002', 'b.txt', ['WU-001']), unit('WU-001', 'a.txt', [])] }
+          const value = stage === 'browser' ? { index: input.remaining[0].index }
+            : stage === 'draft' ? { design: 'Write and validate two text files in dependency order.', units: [unit('WU-002', 'b.txt', ['WU-001']), unit('WU-001', 'a.txt', [])] }
             : stage === 'implement' ? { changes: [{ path: input.unit.file_scope[0], content: input.unit.id + '\\n' }] }
             : { verdict: 'PASS', blockers: [], ...(input.candidate ? { candidate: input.candidate } : {}) };
           return { stopReason: 'stop', content: [{ type: 'text', text: JSON.stringify(value) }] };
@@ -60,7 +63,8 @@ test('Pi loads Telar commands and only runs native model workflows', { timeout: 
 
   const child = spawn(process.env.PI_BIN || 'pi', ['--offline', '--no-session', '--mode', 'rpc', '-e', capture], {
     cwd: project,
-    env: { PATH: process.env.PATH, HOME: home, PI_CODING_AGENT_DIR: config },
+    env: { PATH: process.env.PATH, HOME: home, PI_CODING_AGENT_DIR: config,
+      PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH || join(homedir(), process.platform === 'darwin' ? 'Library/Caches/ms-playwright' : '.cache/ms-playwright') },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   let stderr = '';
@@ -169,12 +173,28 @@ test('Pi loads Telar commands and only runs native model workflows', { timeout: 
     assert.match(truncated.notifications.at(-1).message, /FAIL \(iteration 3 of 3\)/);
     assert.match(truncated.notifications.at(-1).message, /Escalate/);
 
-    writeFileSync(join(project, '.gitignore'), '.tl-telar/\n');
+    writeFileSync(join(project, '.gitignore'), '.tl-telar/\nnode_modules/\n');
+    writeFileSync(join(project, 'README.md'), '# Fixture project conventions\n');
+    writeFileSync(join(project, '.tl-telar', 'pi-roles.json'), JSON.stringify({ architect: 'google/gemini-2.5-pro', reviewer: 'google/gemini-2.5-pro' }));
     mkdirSync(join(project, 'tests'));
     writeFileSync(join(project, 'tests', 'fixture.test.js'), "require('node:test')('work unit A exists', () => require('node:assert/strict').match(require('node:fs').readFileSync('a.txt','utf8'), /WU-001/));\n");
-    writeFileSync(join(project, '.tl-telar', 'verification.json'), JSON.stringify({ criteria: [
-      { id: 'fixture-a', requirementId: 'a', method: 'command', environment: 'fixture', runnerId: 'node-test', expected: 'A exists', files: ['tests/fixture.test.js'] },
-    ] }));
+    const fixtures = [{ id: 'fixture-a', requirementId: 'a', method: 'command', environment: 'fixture', runnerId: 'node-test', expected: 'A exists', files: ['tests/fixture.test.js'] }];
+    if (process.env.TELAR_PLAYWRIGHT_MODULE) {
+      const { snapshot } = require(join(root, 'scripts/tl-telar-workflow-state.js'));
+      mkdirSync(join(project, 'node_modules'));
+      symlinkSync(process.env.TELAR_PLAYWRIGHT_MODULE, join(project, 'node_modules/playwright'));
+      browserFixture = createServer((_req, res) => {
+        res.setHeader('x-telar-candidate', snapshot(project).candidate);
+        res.setHeader('content-type', 'text/html');
+        res.end('<button onclick="document.querySelector(\'p\').textContent=\'Saved\'">Save</button><p>Ready</p>');
+      });
+      browserFixture.listen(0, '127.0.0.1');
+      await once(browserFixture, 'listening');
+      const url = `http://127.0.0.1:${browserFixture.address().port}`;
+      fixtures.push({ id: 'fixture-live', requirementId: 'a', method: 'interactive-browser', environment: 'fixture', runnerId: 'playwright-live', expected: 'Save is visible', origin: url, url, driver: 'native-guided',
+        steps: [{ action: 'click', role: 'button', name: 'Save' }, { action: 'expectText', text: 'Saved' }] });
+    }
+    writeFileSync(join(project, '.tl-telar', 'verification.json'), JSON.stringify({ criteria: fixtures }));
     const testArgv = JSON.stringify(['node', '-e', "if (!require('fs').existsSync('allow-tests')) process.exit(1); if (require('fs').existsSync('modify-unrelated')) require('fs').writeFileSync('unrelated.txt','unexpected')"]);
     const started = await prompt('/telar-orchestrate Create A, then B, with validation between them.', testArgv);
     assert.match(started.notifications.at(-1).message, /Paused.*validation/i);
@@ -198,14 +218,19 @@ test('Pi loads Telar commands and only runs native model workflows', { timeout: 
     assert.equal(execFileSync('git', ['status', '--porcelain'], { cwd: project, encoding: 'utf8' }).split('\n').filter(line => line && !line.startsWith('??')).length, 0);
     const phases = readFileSync(stages, 'utf8').trim().split('\n').map(line => JSON.parse(line));
     assert.equal(phases.filter(entry => entry.stage === 'design').length, 6);
+    assert.equal(phases.find(entry => entry.stage === 'draft').hasDiscovery, true);
+    assert.equal(phases.find(entry => entry.stage === 'draft').provider, 'google');
+    assert.ok(phases.filter(entry => entry.stage === 'implement').every(entry => entry.provider === 'openai-codex'));
     assert.deepEqual(phases.filter(entry => entry.stage === 'implement').map(entry => [entry.id, entry.dependencies]),
       [['WU-001', {}], ['WU-002', { 'a.txt': 'WU-001\n' }]]);
     assert.deepEqual(phases.filter(entry => entry.stage === 'review').map(entry => [entry.id, entry.provider]),
       [['WU-001', 'google'], ['WU-002', 'google']]);
     assert.deepEqual(phases.filter(entry => entry.stage === 'final').map(entry => entry.provider).sort(), ['google', 'openai-codex']);
+    if (browserFixture) assert.deepEqual(phases.filter(entry => entry.stage === 'browser').map(entry => [entry.provider, entry.observedSaved]),
+      Array.from({ length: 3 }, () => [['google', false], ['google', true]]).flat());
   } finally {
     clearTimeout(deadline);
     child.kill('SIGKILL');
-    try { await closed; } finally { rmSync(temp, { recursive: true, force: true }); }
+    try { await closed; } finally { browserFixture?.close(); rmSync(temp, { recursive: true, force: true }); }
   }
 });

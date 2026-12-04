@@ -1,9 +1,21 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { advance, parsePlan, renderPlan, type RunState } from '../../pi/orchestration.ts';
+import { resolveRoles } from '../../pi/model-policy.ts';
 
 const unit = (id: string, file: string, deps: string[] = []) => ({ id, title: id, spec: 'Change this project file', file_scope: [file], deps, data_contracts: ['Text file'], edge_cases: ['Empty input'], test_plan: ['Run test'], risk_tier: 'standard' });
 const plan = parsePlan({ design: 'A testable change', units: [unit('WU-002', 'b.txt', ['WU-001']), unit('WU-001', 'a.txt')] });
+
+test('native role overrides are pinned, available and independent from the developer family', () => {
+  const codex = { provider: 'openai-codex', id: 'a' };
+  const gemini = { provider: 'google', id: 'gemini-b' };
+  const allowed = [codex, gemini];
+  assert.deepEqual(resolveRoles(codex, allowed, { architect: 'google/gemini-b', reviewer: 'google/gemini-b' }),
+    { architect: gemini, developer: codex, reviewer: gemini, verifier: gemini });
+  for (const overrides of [{ reviewer: 'openai-codex/a' }, { developer: 'anthropic/claude' }, { verifier: 'openai-codex/a' }, { manager: 'openai-codex/a' }]) {
+    assert.throws(() => resolveRoles(codex, allowed, overrides));
+  }
+});
 
 test('rejects cycles and unsafe paths before execution', () => {
   for (const units of [[unit('WU-001', '../a')], [unit('WU-001', 'a', ['WU-001'])], [unit('WU-001', '.git/config')],

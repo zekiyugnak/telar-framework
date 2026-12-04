@@ -10,6 +10,7 @@ const { promisify } = require('node:util');
 const { evaluateAttempt, verificationContractId } = require('./tl-telar-verification-evidence.js');
 const { snapshot } = require('./tl-telar-workflow-state.js');
 const { runBrowserProof, validateBrowserProof } = require('./tl-telar-browser-proof.js');
+const { journalVerification, checkVerification } = require('./tl-telar-verification-journal.js');
 const hash = bytes => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
 const digestFixture = 'sha256:' + '0'.repeat(64);
 const exec = promisify(execFile);
@@ -36,11 +37,12 @@ function prepareContract(config) {
       item.files.every(file => typeof file === 'string' && FILE.test(file) && !file.split('/').includes('node_modules'))) {
       return { ...item, runnerConfigDigest: hash(JSON.stringify(item.files)) };
     }
-    if (item?.method === 'interactive-browser' && item.runnerId === 'playwright-live') {
+    if (item?.method === 'interactive-browser' && item.runnerId === 'playwright-live' &&
+      [undefined, 'declared', 'native-guided'].includes(item.driver)) {
       const browser = { url: item.url, candidate: digestFixture, steps: item.steps };
       const target = validateBrowserProof(browser);
       if (target.origin !== item.origin) throw new Error('Approved browser origin does not match the target.');
-      return { ...item, runnerConfigDigest: hash(JSON.stringify([item.url, item.steps])) };
+      return { ...item, runnerConfigDigest: hash(JSON.stringify([item.url, item.steps, item.driver ?? 'declared'])) };
     }
     throw new Error('Unsupported or invalid verification runner.');
   });
@@ -75,7 +77,7 @@ async function runVerification(config, candidate, { runCommand, runBrowser, appr
           }
         }
       } else if (item.method === 'interactive-browser' && runBrowser) {
-        const result = await runBrowser({ url: item.url, candidate, steps: item.steps });
+        const result = await runBrowser({ url: item.url, candidate, steps: item.steps, driver: item.driver ?? 'declared' });
         event.observed = result.observed;
         event.observation = result.observation;
         artifacts.set(toolCallId, Buffer.from(JSON.stringify(result)));
@@ -99,7 +101,7 @@ function readConfig(cwd, rel) {
   return JSON.parse(fs.readFileSync(file, 'utf8'));
 }
 
-async function verifyCheckout(cwd, config, approvedContract, signal) {
+async function verifyCheckout(cwd, config, approvedContract, signal, choose) {
   if (typeof approvedContract !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(approvedContract)) throw new Error('The approved contract digest is required.');
   const prepared = prepareContract(config);
   if (prepared.contractId !== approvedContract) return { status: 'BLOCKED', reason: 'Verification contract changed after approval.', criteria: [] };
@@ -128,7 +130,8 @@ async function verifyCheckout(cwd, config, approvedContract, signal) {
     },
     runBrowser: browser && (options => {
       if (signal?.aborted) throw new Error('Cancelled.');
-      return runBrowserProof(options, browser);
+      if (options.driver === 'native-guided' && typeof choose !== 'function') throw new Error('Native guided browser verifier is unavailable.');
+      return runBrowserProof(options, browser, { signal, choose: options.driver === 'native-guided' ? choose : undefined });
     }),
   });
   if (signal?.aborted || before.candidate !== snapshot(cwd).candidate) return { status: 'BLOCKED', reason: 'Cancelled or candidate changed during verification.', criteria: [] };
@@ -136,12 +139,18 @@ async function verifyCheckout(cwd, config, approvedContract, signal) {
 }
 
 async function main(argv) {
-  const [verb, rel, approval] = argv;
+  const [verb, rel, approval, phase] = argv;
   const cwd = fs.realpathSync(process.cwd());
   if (verb === 'candidate' && argv.length === 1) return { candidate: snapshot(cwd).candidate };
   if (verb === 'describe' && argv.length === 2) return prepareContract(readConfig(cwd, rel));
   if (verb === 'run' && argv.length === 3) return verifyCheckout(cwd, readConfig(cwd, rel), approval);
-  throw new Error('Usage: node tl-telar-verify-workflow.js candidate | describe <contract.json> | run <contract.json> <approved-digest>');
+  if ((verb === 'run-record' || verb === 'check-record') && argv.length === 4) {
+    const config = readConfig(cwd, rel);
+    if (prepareContract(config).contractId !== approval) return { status: 'BLOCKED', reason: 'Verification contract changed after approval.' };
+    const opts = { root: cwd, phase, contract: approval };
+    return verb === 'run-record' ? journalVerification(opts, () => verifyCheckout(cwd, config, approval)) : checkVerification(opts);
+  }
+  throw new Error('Usage: node tl-telar-verify-workflow.js candidate | describe <contract.json> | run <contract.json> <approved-digest> | run-record/check-record <contract.json> <approved-digest> <WU-001|final>');
 }
 
 if (require.main === module) main(process.argv.slice(2)).then(result => {

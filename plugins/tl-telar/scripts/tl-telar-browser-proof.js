@@ -28,12 +28,16 @@ function validateBrowserProof(config) {
 
 /** Execute a pre-approved scenario on an isolated browser context. This is a
  * loopback test runner, not a browser sandbox for untrusted websites or code. */
-async function runBrowserProof(config, playwright) {
+async function runBrowserProof(config, playwright, { choose, signal } = {}) {
   const target = validateBrowserProof(config);
   if (!playwright?.chromium) throw new Error('Playwright Chromium is unavailable.');
+  signal?.throwIfAborted();
   const browser = await playwright.chromium.launch({ timeout: 10000 });
+  const abort = () => { void browser.close().catch(() => {}); };
+  signal?.addEventListener('abort', abort, { once: true });
   let denied = false;
   try {
+    signal?.throwIfAborted();
     const context = await browser.newContext({ serviceWorkers: 'block', acceptDownloads: false });
     context.setDefaultTimeout(1800);
     context.setDefaultNavigationTimeout(4000);
@@ -63,8 +67,24 @@ async function runBrowserProof(config, playwright) {
     let interactions = 0, passedAssertions = 0;
     let unexpectedNavigation = false, approvedReload = false;
     page.on('framenavigated', frame => { if (frame === page.mainFrame() && !approvedReload) unexpectedNavigation = true; });
-    for (const step of config.steps) {
+    const remaining = new Set(config.steps.keys());
+    while (remaining.size) {
+      signal?.throwIfAborted();
       if (denied || unexpectedNavigation) throw new Error('Browser attempted an unapproved request or navigation.');
+      let index = remaining.values().next().value;
+      if (choose) {
+        const visibleText = await page.locator('body').innerText({ timeout: 1800 });
+        index = await choose({ remaining: [...remaining].map(i => ({ index: i, action: config.steps[i].action,
+          // Fill values stay inside the already-approved runner configuration.
+          target: config.steps[i].label ?? config.steps[i].name ?? config.steps[i].text })), visibleText: visibleText.slice(0, 2000) });
+      }
+      if (!Number.isInteger(index) || !remaining.has(index) || (index === config.steps.length - 1 && remaining.size > 1)) {
+        throw new Error('Verifier requested an unapproved browser action or skipped required steps.');
+      }
+      signal?.throwIfAborted();
+      if (denied || unexpectedNavigation) throw new Error('Browser attempted an unapproved request or navigation.');
+      remaining.delete(index);
+      const step = config.steps[index];
       if (step.action === 'click') { await page.getByRole(step.role, { name: step.name, exact: true }).click(); interactions++; }
       else if (step.action === 'fill') { await page.getByLabel(step.label, { exact: true }).fill(step.value); interactions++; }
       else if (step.action === 'reload') {
@@ -79,7 +99,10 @@ async function runBrowserProof(config, playwright) {
     if (denied || unexpectedNavigation) throw new Error('Browser attempted an unapproved request or navigation.');
     return { observed: { origin: target.origin, build: config.candidate, interactions, passedAssertions },
       observation: `Observed ${interactions} interaction(s) and ${passedAssertions} visible assertion(s) in Chromium.` };
-  } finally { await browser.close(); }
+  } finally {
+    signal?.removeEventListener('abort', abort);
+    await browser.close();
+  }
 }
 
 module.exports = { runBrowserProof, validateBrowserProof };

@@ -48,12 +48,20 @@ test('real Playwright browser observes persistence and refuses a wrong build', {
     assert.equal(result.observed.build, candidate);
     assert.equal(result.observed.interactions, 3);
     assert.equal(result.observed.passedAssertions, 1);
+    const observations = [];
+    const guided = await runBrowserProof({ url, candidate, steps }, playwright, { choose: async ({ remaining, visibleText }) => {
+      observations.push(visibleText);
+      return remaining[0].index;
+    } });
+    assert.equal(guided.observed.passedAssertions, 1);
+    assert.match(observations[2], /Saved: Taylor/);
+    await assert.rejects(runBrowserProof({ url, candidate, steps }, playwright, { choose: async () => 99 }), /approved browser action/);
     await assert.rejects(runBrowserProof({ url, candidate: 'sha256:' + 'b'.repeat(64), steps }, playwright), /candidate/);
 
     const cwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'telar-browser-contract-')));
     try {
       await run('git', ['init', '-q'], { cwd });
-      fs.writeFileSync(path.join(cwd, '.gitignore'), 'node_modules/\n');
+      fs.writeFileSync(path.join(cwd, '.gitignore'), 'node_modules/\n.tl-telar/\n');
       fs.mkdirSync(path.join(cwd, 'node_modules'));
       fs.symlinkSync(process.env.TELAR_PLAYWRIGHT_MODULE, path.join(cwd, 'node_modules/playwright'));
       fs.writeFileSync(path.join(cwd, 'fixture.test.js'), "require('node:test')('fixture', () => require('node:assert/strict').equal(2 + 2, 4));\n");
@@ -64,12 +72,20 @@ test('real Playwright browser observes persistence and refuses a wrong build', {
       fs.writeFileSync(path.join(cwd, 'verification.json'), JSON.stringify(config));
       servedBuild = snapshot(cwd).candidate;
       const { contractId } = prepareContract(config);
-      const script = require.resolve('../../scripts/tl-telar-verify-workflow.js');
-      const invocation = [script, 'run', 'verification.json', contractId];
-      const { stdout } = await run(process.execPath, invocation, { cwd, timeout: 15000 });
-      assert.equal(JSON.parse(stdout).status, 'PASS');
-      servedBuild = candidate;
-      await assert.rejects(run(process.execPath, invocation, { cwd, timeout: 15000 }), err => err.code === 2 && JSON.parse(err.stdout).status === 'BLOCKED');
+      const distributions = [require.resolve('../../scripts/tl-telar-verify-workflow.js'),
+        require.resolve('../../plugins/tl-telar/scripts/tl-telar-verify-workflow.js')];
+      for (const [index, script] of distributions.entries()) {
+        servedBuild = snapshot(cwd).candidate;
+        const args = ['verification.json', contractId, `WU-00${index + 1}`];
+        const invocation = [script, 'run-record', ...args];
+        const check = [script, 'check-record', ...args];
+        const { stdout } = await run(process.execPath, invocation, { cwd, timeout: 15000 });
+        assert.equal(JSON.parse(stdout).status, 'PASS');
+        assert.equal(JSON.parse((await run(process.execPath, check, { cwd })).stdout).status, 'PASS');
+        servedBuild = candidate;
+        await assert.rejects(run(process.execPath, invocation, { cwd, timeout: 15000 }), err => err.code === 2 && JSON.parse(err.stdout).status === 'BLOCKED');
+        await assert.rejects(run(process.execPath, check, { cwd }), err => err.code === 2 && JSON.parse(err.stdout).status === 'BLOCKED');
+      }
     } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
   } finally { server.close(); }
 });

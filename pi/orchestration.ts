@@ -11,6 +11,7 @@ export type Plan = { design: string; units: Unit[] };
 export type RunState = {
   request: string; plan: Plan; phase: 'design' | 'plan' | 'approve' | 'implement' | 'validate' | 'review' | 'final' | 'complete';
   completed: string[]; current?: string; testArgv: string[]; primary: string; counterpart: string;
+  architect?: string; verifier?: string;
   verification?: { contractId: string; pendingCandidate?: string; attempts: { candidate: string; status: 'PASS' | 'FAIL' | 'BLOCKED'; attemptId?: string }[] };
 };
 export const maxFileBytes = 24 * 1024;
@@ -75,7 +76,8 @@ export function renderPlan(state: RunState): string {
 export function parseState(value: unknown): RunState {
   if (!record(value) || typeof value.request !== 'string' || !value.request.trim() || value.request.length > 8192
     || !strings(value.testArgv) || !value.testArgv.length || !strings(value.completed)
-    || !line(value.primary) || !line(value.counterpart) || !['design', 'plan', 'approve', 'implement', 'validate', 'review', 'final', 'complete'].includes(String(value.phase))) {
+    || !line(value.primary) || !line(value.counterpart) || (value.architect !== undefined && !line(value.architect))
+    || (value.verifier !== undefined && !line(value.verifier)) || !['design', 'plan', 'approve', 'implement', 'validate', 'review', 'final', 'complete'].includes(String(value.phase))) {
     throw new Error('Invalid Pi orchestration checkpoint.');
   }
   const state = { ...value, plan: parsePlan(value.plan) } as RunState;

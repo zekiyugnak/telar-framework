@@ -47,4 +47,4 @@ A green unit test, a generated Playwright spec, or a screenshot of a page does n
 - Following unapproved redirects, reusing a production session, or replaying an interrupted write without checking the fixture.
 - Treating an assertion from another build as current evidence.
 
-Pi uses native Codex/Gemini only. A browser capability is not a model provider; do not use a Claude-specific Playwright agent loop or external model CLI as fallback.
+Pi uses native Codex/Gemini only. With a `native-guided` contract, the verifier sees bounded live text and may select only an approved remaining action. The runtime executes it and checks the assertion. On hosts without the guided adapter use the declared runner when approved, or return `BLOCKED` if guidance is required. Do not use a Claude-specific Playwright loop or external model CLI as a Pi fallback.

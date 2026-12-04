@@ -1,6 +1,6 @@
 ---
 name: "web-e2e-testing-expert"
-description: "Web Tester/Verifier for agent-mediated interactive browser acceptance and repeatable E2E suites. Apply `skills/orchestration/interactive-e2e-verification.md` for live evidence on any web stack. The Refine/TanStack/Supaba"
+description: "Verify live browser journeys and maintain repeatable Playwright E2E tests with candidate-bound evidence."
 source_type: "agent"
 source_file: "agents/web-e2e-testing-expert.md"
 ---

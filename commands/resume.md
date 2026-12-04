@@ -19,7 +19,7 @@ Sets the orchestrated-mode trigger and loads `skills/orchestration/recovery`. Th
 
 ## Resume a declared verification contract
 
-Retain the originally approved `.tl-telar/verification.json` digest and confirm it via the installed verifier. If the candidate changed, rerun mandatory proofs before review. If the digest changed, require a fresh plan approval. For an interrupted browser action, stop until the user has inspected and reset the approved disposable fixture; do not automatically replay mutations. Missing state, approval or runner is `BLOCKED`.
+Retain the originally approved `.tl-telar/verification.json` digest and call the installed verifier with `check-record .tl-telar/verification.json <approved-digest> <WU-ID-or-final>`. If the candidate changed, rerun mandatory proofs via `run-record` before review. If the digest changed, require a fresh plan approval. For an interrupted browser action, stop until the user has verified the previous run stopped and reset the disposable fixture; do not automatically replay mutations. Missing state, approval or runner is `BLOCKED`.
 
 ## When NOT to use
 

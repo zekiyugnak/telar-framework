@@ -2,6 +2,7 @@
 id: web-e2e-testing-expert
 model: sonnet
 category: agent
+description: Verify live browser journeys and maintain repeatable Playwright E2E tests with candidate-bound evidence.
 tags: [e2e, playwright, supabase, refine, tanstack, web, automation]
 capabilities:
   - Playwright E2E for Refine + TanStack Router web apps

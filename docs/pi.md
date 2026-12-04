@@ -44,7 +44,7 @@ All three independent reviews must return valid PASS verdicts. A missing counter
 
 Run from the Git root of a trusted project, with Bash, Git, `jq`, and both Codex and Gemini configured in Pi. Use `/telar-orchestrate <request>` and supply a local validation command as a JSON argv array, for example `["npm", "test"]`. Use an actual test command you trust: it runs in the checkout after applying a work unit, and again before final review. Do not use a no-op validator. The model does not control the executable or its arguments.
 
-1. The current model drafts a design and scoped work-unit graph based on the request and project path inventory.
+1. The architect drafts a design and scoped work-unit graph based on the request, project path inventory, and any read-only excerpts you approve for planning. Accepted files from dependencies are read-only context for later work units.
 2. Six design lenses and three plan reviewers must pass before you approve the plan. Critical units require another confirmation before writes.
 3. The shared scheduler selects dependency-ready units **one at a time**. The current model proposes bounded text updates for exact approved paths. Telar applies them, runs local validation, and requires the other native model to pass the shared risk-tiered review roster.
 4. A final local validation and cross-model integration review must pass before `COMMIT-READY`. Telar never stages, commits or pushes.
@@ -52,6 +52,10 @@ Run from the Git root of a trusted project, with Bash, Git, `jq`, and both Codex
 The plan, execution table, and private checkpoint live in `.tl-telar/`. Add `.tl-telar/` to `.gitignore` before starting: Pi refuses to write a checkpoint that is not ignored or is already tracked. The checkpoint contains scoped source snapshots for crash-safe replay and final review. To enforce named test/browser proofs in addition to the validation command, configure and approve `.tl-telar/verification.json`; see [the evidence contract](workflow-v2-evidence.md). A shared lock excludes other Telar sessions. Pi never takes over a foreign lock automatically. If the process was killed and left a lock, verify its owner has stopped before you clear it using your normal Telar recovery procedure.
 
 On a test or review failure, fix the issue within the current approved scope and run `/telar-resume`. Remaining units do not start until the failed gate passes. If design or plan review rejects the draft, use `/telar-orchestrate --replan <revised request>` before implementation; it requires confirmation. Plan drafting and scoped review send data to the native providers shown on screen. Keep secrets out of the request and scope.
+
+### Optional native role profile
+
+The active Pi model supervises. By default it also plans and implements; the selected opposite native family reviews and performs guided browser verification. Override model IDs with `.tl-telar/pi-roles.json`, using exact `provider/model` values and only these keys: `architect`, `developer`, `reviewer`, `verifier`. Reviewer and verifier must remain in the opposite family from the developer. Models are pinned on resume; a missing required model blocks instead of routing to another CLI. This profile selects IDs, not provider-specific reasoning levels.
 
 ### Pi-specific limits
 
