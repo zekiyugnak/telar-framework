@@ -90,6 +90,7 @@ jobs:
           # Hooks: exclude *.deprecated.sh markers (kept on disk for discoverability,
           # not registered in settings.json).
           HOOKS=$(find hooks -maxdepth 1 -name '*.sh' -not -name '*.deprecated.sh' | wc -l | tr -d ' ')
+          HOOKS=$(( HOOKS + $(jq '[.hooks[][] | .hooks[]] | length' hooks/hooks.json) ))
           RULES=$(find rules -maxdepth 1 -name '*.md' | wc -l | tr -d ' ')
           # Scripts: include *.ts (e.g. tl-telar-fetch-pr-comments.ts).
           SCRIPTS=$(find scripts -maxdepth 1 \( -name '*.js' -o -name '*.sh' -o -name '*.ts' \) | wc -l | tr -d ' ')

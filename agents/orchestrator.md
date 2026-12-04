@@ -193,6 +193,7 @@ Write `.tl-telar/plans/active-plan.md` from the template (`resources/templates/o
 - `<!-- approved: <ISO8601 now> -->`
 - `<!-- gate-iterations: <N from plan-review-gate> -->`
 - `<!-- user-approved: true -->`
+- For declared proof, `<!-- verification-contract: <approved-sha256-digest> -->` from the user's approved contract. Preserve this marker until a new approval is recorded.
 - `<!-- status: in-progress -->`
 - Goal, user request, and the WU list.
 
@@ -315,7 +316,7 @@ After Step 7.5 completes (PASS or user cancels), proceed to Step 8.
 
 ## Step 8: Close
 
-Print a final "all WUs COMMIT-READY" summary, then flip the status sentinel and archive ephemeral execution state.
+For declared verification, run `check-record .tl-telar/verification.json <approved-digest> final` with the installed verifier after independent final review and before changing state. If it does not return `PASS`, do not mark the sentinel completed. With current evidence, emit `COMMIT-READY` as a standalone heading followed by the summary, then flip the sentinel and archive ephemeral execution state (retain the verification journal and approved plan for the Stop hook).
 
 **Flip status: in-progress → completed.** Sub-spec 4 ships the `recovery` skill, which consumes the `<!-- status: in-progress -->` sentinel in `.tl-telar/plans/active-plan.md`. Now that recovery is operational, leaving a finished run as `in-progress` would cause stale recovery prompts on every subsequent SessionStart. After a successful close (all WUs COMMIT-READY, final review pass), orchestrator MUST flip the sentinel:
 

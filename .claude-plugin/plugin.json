@@ -1,7 +1,7 @@
 {
   "name": "tl-telar",
   "version": "0.19.0",
-  "description": "Agentic engineering framework for cross-platform apps: mobile (React Native, Flutter), web (Astro, Next.js, TanStack), Rust services, and desktop - 51 agents, 134 skills, 24 commands, 4 hooks, 7 rules, 35 scripts",
+  "description": "Agentic engineering framework for cross-platform apps: mobile (React Native, Flutter), web (Astro, Next.js, TanStack), Rust services, and desktop - 51 agents, 134 skills, 24 commands, 5 hooks, 7 rules, 36 scripts",
   "author": {
     "name": "Zeki Yugnak",
     "url": "https://github.com/zekiyugnak"

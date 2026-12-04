@@ -1,6 +1,6 @@
 # Workflow v2 evidence contract
 
-This is the shared acceptance boundary for declared verification. Pi enforces `.tl-telar/verification.json` when approved at the start of an orchestrated run. Claude Code and Codex call `run-record` at validation and `check-record` after review to consume candidate-bound runtime state. Their model-driven controllers must invoke those checks. The verifier does not replace independent code review or grant COMMIT-READY.
+This is the shared acceptance boundary for declared verification. Pi enforces `.tl-telar/verification.json` when approved at the start of an orchestrated run. Claude Code and Codex call `run-record` at validation and `check-record` after review to consume candidate-bound runtime state. Their bundled `Stop` hook checks the current candidate and active-plan identity before accepting a `COMMIT-READY` heading or the standard `Plan status: completed.` summary for opted-in projects. The journal ties the result to the active plan even if its status sentinel is updated. Enable/trust plugin hooks in the host before using this mode. After human approval, the active plan pins the contract as `<!-- verification-contract: sha256:… -->`; removing the configuration does not disable that approved gate. The verifier does not replace independent code review. The hook guards final turn closure, not every intermediate workflow transition, and is not a security boundary against an actor with unrestricted checkout access.
 
 ## Responsibilities
 
