@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-04
+
+### Added
+
+- Native Pi package with `/telar-orchestrate`, `/telar-resume`, `/telar-review-plan`, `/telar-status`, `/telar-prime`, and `/telar-okf`.
+- Pi orchestration uses native Codex and Gemini for design, planning, scoped implementation, and independent review. Work units run sequentially, and failed gates can resume from a local checkpoint. Telar does not stage, commit, or push.
+
+### Changed
+
+- The shared dispatcher refuses external model CLI dispatch and legacy role routing on Pi. Existing Claude Code and Codex paths are unchanged.
+- Release automation synchronizes the Pi package and documentation site versions with the host plugin manifests.
+
 ## [0.18.0] - 2026-11-09
 
 ### Added

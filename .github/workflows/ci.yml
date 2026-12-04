@@ -33,6 +33,28 @@ jobs:
           fi
           echo "Codex artifacts are in sync with source."
 
+  pi-native:
+    name: Pi native integration tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install Pi and local script dependencies
+        run: |
+          npm install -g @earendil-works/pi-coding-agent@1.8.0
+          sudo apt-get update
+          sudo apt-get install -y jq python3-yaml
+      - name: Verify package discovery and native-only policy
+        run: |
+          node --test tests/pi/*.test.ts
+          package_dir=$(mktemp -d)
+          archive=$(npm pack --silent --pack-destination "$package_dir")
+          tar -xzf "$package_dir/$archive" -C "$package_dir"
+          TELAR_PACKAGE_ROOT="$package_dir/package" node tests/pi/rpc-smoke.js
+          bash tests/pi/dispatch-policy.sh
+
   validate:
     name: Validate agents, skills, blueprints
     runs-on: ubuntu-latest

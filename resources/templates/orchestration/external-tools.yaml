@@ -7,17 +7,18 @@ runtime:
   # orchestrator/moderator/implementer. The OTHER models are reached via adapters.
   #   claude = Claude Code drives; Codex/Gemini via their adapters (legacy default).
   #   codex  = Codex drives; Claude reached via the claude.sh adapter (cross-model review).
+  #   pi     = Pi-native orchestration; external CLI adapters and shell role routing are disabled.
   #   auto   = resolve at runtime (precedence below).
   # Resolution precedence (highest first) — implemented by:
   #   tl-telar-external-tools.sh resolve-host [--host <h>]
   #     1. --host <h> CLI flag
   #     2. $TL_TELAR_HOST env var (name below)
   #     3. runtime.host here (when not "auto")
-  #     4. runtime detection (TL_TELAR_HOST / CODEX_* / CLAUDECODE markers)
+  #     4. runtime detection (CODEX_* / CLAUDECODE markers; Pi is explicit only)
   #     5. legacy fallback: "claude"
-  # The resolved host picks routing.profiles.<host>. A model whose home host ==
-  # the active host runs NATIVELY (never nests its own CLI); every other model
-  # runs via its adapter. That single rule is what makes the roster symmetric.
+  # For hosts other than Pi, the resolved host picks routing.profiles.<host>.
+  # A model whose home host == the active host runs NATIVELY (never nests its
+  # own CLI); every other model runs via its adapter.
   # BACKWARD COMPAT: a config with NO runtime + NO routing.profiles behaves exactly
   # as before (Claude-primary) — resolve-role falls back to routing.roles.
   host: auto

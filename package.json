@@ -1,0 +1,29 @@
+{
+  "name": "telar-pi",
+  "version": "0.19.0",
+  "private": true,
+  "description": "Native Codex and Gemini orchestration for Telar on Pi",
+  "license": "MIT",
+  "keywords": ["pi-package"],
+  "files": [
+    "pi/*.ts",
+    "scripts/tl-telar-prime.sh",
+    "scripts/tl-telar-orchestration-lock.sh",
+    "scripts/tl-telar-wu-scheduler.js",
+    "scripts/tl-telar-reviewer-roster.js",
+    "skills/okf-knowledge-authoring.md",
+    "skills/orchestration/plan-review-gate/references/reviewer-prompts.md",
+    "skills/orchestration/plan-review-gate/references/verdict-schema.md",
+    "resources/rubrics/orchestration/*.md",
+    "docs/pi.md"
+  ],
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "pi": {
+    "extensions": ["./pi/index.ts"],
+    "skills": [],
+    "prompts": [],
+    "themes": []
+  }
+}

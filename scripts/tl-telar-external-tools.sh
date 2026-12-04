@@ -345,6 +345,10 @@ ledger_append() {
 # ---------- Subcommands ----------
 
 cmd_health() {
+  if [[ "$(resolve_host)" == "pi" ]]; then
+    echo '{"status":"disabled","host":"pi","adapters":{}}'
+    return 0
+  fi
   # Build the response as a structured object via Node so trailing-comma /
   # JSON-shape bugs cannot occur even on the common path where no adapters
   # are enabled (default config).
@@ -479,6 +483,13 @@ cmd_dispatch() {
   fi
   if [[ -z "$worktree" ]]; then
     usage_err "dispatch requires --worktree"
+  fi
+
+  # Pi never dispatches to an external CLI. Check before auto-routing or health
+  # probes, including for adapters with aliases or a generic compat type.
+  if [[ "$(resolve_host)" == "pi" ]]; then
+    echo '{"error_type":"external_dispatch_disabled","host":"pi","detail":"Use Pi-native Codex or Gemini; no external CLI fallback is allowed."}'
+    return 5
   fi
 
   # Fail-closed dependency check.  jq is needed for adapter envelope parsing
@@ -825,7 +836,8 @@ resolve_host() {
   # Resolve the active agentic HOST. Precedence (highest first):
   #   1. explicit flag ($1)   2. $TL_TELAR_HOST   3. runtime.host (config, when != "auto")
   #   4. runtime detection (CODEX_* / CLAUDECODE markers)   5. legacy fallback "claude".
-  # Echoes one of: claude|codex|gemini. Never fails — always resolves to a valid host.
+  # Echoes one of: claude|codex|gemini|pi. Pi must identify itself explicitly
+  # (flag, TL_TELAR_HOST, or config); inherited PI_* variables are not proof.
   local flag_host="${1:-}"
   local host=""
   if [[ -n "$flag_host" ]]; then
@@ -846,7 +858,7 @@ resolve_host() {
     fi
   fi
   case "$host" in
-    claude|codex|gemini) : ;;
+    claude|codex|gemini|pi) : ;;
     *) host="claude" ;;   # unknown value -> safe legacy default
   esac
   printf '%s' "$host"
@@ -911,6 +923,14 @@ cmd_resolve_role() {
     echo '{"error_type":"bad_args","detail":"resolve-role requires a role name"}' >&2
     return 2
   fi
+  local host
+  host="$(resolve_host "$flag_host")"
+  if [[ "$host" == "pi" ]]; then
+    # Pi resolves roles natively. Never reuse legacy shell roles, which can
+    # select native Claude or external CLI adapters.
+    echo '{"error_type":"pi_role_routing_unavailable","host":"pi","detail":"Pi orchestration resolves its models natively; shell role routing is disabled."}'
+    return 5
+  fi
   local parser
   parser=$(detect_yaml_parser)
   if [[ "$parser" == "none" ]]; then
@@ -921,8 +941,6 @@ cmd_resolve_role() {
     echo '{"error_type":"dependency_missing","detail":"node is required for resolve-role JSON assembly"}'
     return 4
   fi
-  local host
-  host="$(resolve_host "$flag_host")"
   local rjson
   rjson=$(routing_json)
   ROUTING_JSON="$rjson" TL_ACTIVE_HOST="$host" node -e '

@@ -112,12 +112,20 @@ jobs:
           jq --arg v "$SEMVER" '(.plugins[] | select(.name == "tl-telar")).version = $v' \
             .claude-plugin/marketplace.json > tmp.json && mv tmp.json .claude-plugin/marketplace.json
 
+          # Pi is distributed from the same repository and release tag.
+          jq --arg v "$SEMVER" '.version = $v' package.json > tmp.json && mv tmp.json package.json
+
           # README badge: rewrites the whole "> By <author> · vX.Y.Z — N agents, ..." line
           # (README line 4), keeping the author part as is.
           sed -i "s|^> By \(.*\) · v[0-9]\+\.[0-9]\+\.[0-9]\+ — .*|> By \1 · v${SEMVER} — ${SUMMARY}|" README.md
 
           # CLAUDE.md header line.
           sed -i "s|^# Telar v[0-9]\+\.[0-9]\+\.[0-9]\+|# Telar v${SEMVER}|" CLAUDE.md
+
+          # Current release labels only; do not touch historical versions or dependencies.
+          sed -Ei "s|(<span>Telar v)[0-9]+\.[0-9]+\.[0-9]+( — MIT)|\1${SEMVER}\2|; s|(<span class=\"eyebrow\">v)[0-9]+\.[0-9]+\.[0-9]+( · plugin for)|\1${SEMVER}\2|" docs/*.html
+          sed -Ei "s|^(# Telar v)[0-9]+\.[0-9]+\.[0-9]+( for Pi)$|\1${SEMVER}\2|" docs/pi.md
+          sed -Ei "s|(git:github.com/zekiyugnak/telar-framework@)v[0-9]+\.[0-9]+\.[0-9]+|\1${TAG}|g" README.md docs/pi.md docs/getting-started.html
 
           # Regenerate AGENTS.md so it reflects current agent set + compile date.
           node scripts/compile-agents-md.js
@@ -128,7 +136,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add .claude-plugin/plugin.json .claude-plugin/marketplace.json \
-                  README.md CLAUDE.md AGENTS.md \
+                  package.json README.md CLAUDE.md AGENTS.md docs/*.html docs/pi.md \
                   .agents/plugins/marketplace.json .codex/agents plugins/tl-telar
           if git diff --cached --quiet; then
             echo "No changes to commit"

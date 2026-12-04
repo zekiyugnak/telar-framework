@@ -1,9 +1,9 @@
 # Telar
 
 > **The agentic engineering framework** — plan, build, review, and ship, with agents.
-> By Zeki Yugnak · v0.18.0 — 51 agents, 133 skills, 24 commands, 4 hooks, 7 rules, 30 scripts
+> By Zeki Yugnak · v0.19.0 — 51 agents, 133 skills, 24 commands, 4 hooks, 7 rules, 30 scripts
 
-Telar is a multi-agent engineering framework for Claude Code and Codex that takes a feature from idea to production — orchestrated planning, adversarial review gates, a persistent knowledge base, cross-model verification, and a new OKF domain-knowledge layer. It spans cross-platform apps end to end: **mobile** (**React Native** & **Flutter**) with deep native integration, **web** (**Astro**, **Next.js**/Tailwind/shadcn, **Vite**/TanStack admin panels), **Rust** service layers, and **desktop** — with stack-aware orchestration, reviewers, and rubrics across every domain.
+Telar is a multi-agent engineering framework for Claude Code, Codex, and Pi that takes a feature from idea to production — orchestrated planning, adversarial review gates, a persistent knowledge base, cross-model verification, and a new OKF domain-knowledge layer. It spans cross-platform apps end to end: **mobile** (**React Native** & **Flutter**) with deep native integration, **web** (**Astro**, **Next.js**/Tailwind/shadcn, **Vite**/TanStack admin panels), **Rust** service layers, and **desktop** — with stack-aware orchestration, reviewers, and rubrics across every domain.
 
 **Config-driven hybrid model roster (v0.13):** assign the best model to each pipeline role — `architect` / `moderator` / `developer` / `reviewer` / `tester` — in `external-tools.yaml`, and mix Claude (Sonnet 5 / Opus 4.8 / Fable 5), **GPT-5.6-sol** (via the Codex adapter) and **Kimi K3** (via a native `kimi` CLI adapter or a generic Anthropic-compatible `compat` adapter) freely. Onboarding a new model is a YAML edit, not a code change; pricing is fail-closed and reviews stay cross-model. Benchmark-tuned defaults: **Sonnet 5 (high)** implements, **Opus 4.8 (high)** escalates on critical work, **Kimi K3** is an opt-in `$0`-marginal cost mode, and review runs **Opus + GPT-5.6-sol** in parallel.
 
@@ -43,7 +43,7 @@ After installation, restart Claude Code to load the plugin. All commands are nam
 
 ### Codex
 
-Telar also ships a generated Codex plugin from the same repository. Install it from the GitHub marketplace source, not from a local checkout:
+Install the generated Codex plugin from the Telar GitHub marketplace:
 
 ```bash
 # Latest development build
@@ -73,6 +73,23 @@ Start a new Codex thread and invoke Telar with `@tl-telar` or specific bundled s
 If you already have a user-level Codex skill with the same name, prefer `@tl-telar` so Codex resolves the Telar plugin context.
 
 Codex plugin installation is separate from the optional `adapters.codex` entry in `.tl-telar/external-tools.yaml`. The plugin loads Telar into Codex; the adapter lets Telar delegate selected orchestration work to the Codex CLI when explicitly enabled.
+
+### Pi
+
+Install from GitHub with Pi 1.8.0 or later:
+
+```bash
+# Stable release
+pi install git:github.com/zekiyugnak/telar-framework@v0.19.0
+```
+
+For the development channel after Pi support has landed in `develop`:
+
+```bash
+pi install git:github.com/zekiyugnak/telar-framework@develop
+```
+
+Start a new Pi session (or run `/reload`) from your project root and verify with `/telar-status`. Configure native Codex and Gemini in Pi, then run `/telar-orchestrate <request>` or `/telar-review-plan docs/PLAN.md`. Use `/telar-resume` for a paused run. Pi never uses Claude or external model CLI runners. See the [Pi guide](docs/pi.md) for prerequisites and limits.
 
 ## Quick start
 
