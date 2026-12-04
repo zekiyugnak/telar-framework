@@ -41,6 +41,10 @@ The orchestrator is a **conductor**: its job is to spawn fresh `Task()` subagent
    - Final review and "Ready for PR" summary.
    - **Spec Layer archive (conditional).** Run `node scripts/tl-telar-spec-archive.js <change-id>` ONLY if this run actually produced a Spec Layer change — i.e. a `tl-telar-spec/changes/<change-id>/` with a `REQUIREMENTS.delta.md` exists (created when requirements were gathered via `skills/requirements-gather.md` → "Step 0"). It merges the delta(s) into `tl-telar-spec/truth/` and moves the change folder to `tl-telar-spec/changes/archive/<date>-<id>/`. If no such change dir exists, SKIP this step — do not run the archive with an unbound/nonexistent `<change-id>` (it would abort with "change directory not found"). **Note:** the orchestrator's own working artifacts live under `.tl-telar/plans/active-plan.md`, which is NOT a Spec Layer change; automatic creation of a `tl-telar-spec/changes/<id>/` from within the orchestrator playbook is not yet wired (deferred — see `docs/superpowers/specs/2026-07-02-telar-spec-layer-design.md`). Today the Spec Layer is exercised through the legacy `/tl-telar:add-feature` / `/tl-telar:create-app` / `/tl-telar:update-requirement` commands, which invoke Step 0.
 
+## Declared live verification
+
+For a plan that requires live browser acceptance, or a project with `.tl-telar/verification.json`, require the approved contract before applying changes. Use the executable `scripts/tl-telar-verify-workflow.js` from the installed plugin for Phase 2 and final integration as described in the orchestrated-execution skill. A missing contract, missing browser capability or non-PASS result is a blocker. Do not grant acceptance from a model summary or ordinary CLI test alone.
+
 ## Input modes
 
 The orchestrator accepts the work to do in one of three forms. All three converge on the same pipeline at the Plan Review Gate (Step 4) — the only difference is how the plan gets produced.

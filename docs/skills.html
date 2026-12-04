@@ -1125,7 +1125,7 @@
 
   <!-- ORCHESTRATION -->
   <section class="group">
-    <h2 id="orch">Orchestration <span class="gc">9</span></h2>
+    <h2 id="orch">Orchestration <span class="gc">10</span></h2>
     <p class="gdesc">The skills behind orchestrated mode. See the <a href="orchestration.html">Orchestration</a> page for the full pipeline.</p>
     <div class="cards">
       <article class="card" data-search="plan-review-gate orchestration review-gate plan-review adversarial multi-agent">
@@ -1163,6 +1163,16 @@
           <li>Fresh adversarial reviewers per pass</li>
           <li>Track transitions; escalate after 3 retries</li>
         </ul><a class="src" href="https://github.com/zekiyugnak/telar-framework/blob/main/skills/orchestration/orchestrated-execution/SKILL.md">Source ↗</a></div>
+      </article>
+      <article class="card" data-search="interactive-e2e-verification playwright browser acceptance evidence">
+        <div class="card-head"><h3>interactive-e2e-verification</h3></div>
+        <p class="desc">Requires observed browser behavior on the approved test build.</p>
+        <div class="chips"><span class="chip">Playwright</span><span class="chip">verification</span></div>
+        <button class="card-toggle" aria-expanded="false">Details</button>
+        <div class="card-detail" hidden><h4>Capabilities</h4><ul>
+          <li>Bind browser actions and visible assertions to acceptance criteria</li>
+          <li>Block when the required runner or evidence is missing</li>
+        </ul><a class="src" href="https://github.com/zekiyugnak/telar-framework/blob/main/skills/orchestration/interactive-e2e-verification.md">Source ↗</a></div>
       </article>
       <article class="card" data-search="adversarial-code-review orchestration review-gate adversarial sidecar multi-agent">
         <div class="card-head"><h3>adversarial-code-review</h3></div>
@@ -1727,7 +1737,7 @@
 </main>
 
 <footer><div class="wrap fl">
-  <span>Telar v0.18.0 — MIT © 2026 Zeki Yugnak</span>
+  <span>Telar v0.19.0 — MIT © 2026 Zeki Yugnak</span>
   <span><a href="https://github.com/zekiyugnak/telar-framework/tree/main/skills">All skills on GitHub</a> · <a href="index.html">Docs home</a></span>
 </div></footer>
 

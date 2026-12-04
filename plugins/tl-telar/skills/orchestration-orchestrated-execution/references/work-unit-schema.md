@@ -41,6 +41,10 @@ deps: []                    # other WU IDs this depends on (DAG)
 checkpoint: false           # if true: interactive mode waits for user after Phase 4; unattended mode resolves the validation up front in plan-readiness (no mid-cycle pause)
 ```
 
+## Verification contract for declared live acceptance
+
+For each required browser flow, record its acceptance ID, expected visible result, proof method, runner, approved environment and artifact. If one requirement needs both automation and interactive proof, use separate proof IDs for that requirement. Bind execution to the actual tested candidate; a green command cannot satisfy an `interactive-browser` criterion. See `skills/orchestration/interactive-e2e-verification.md` and `docs/workflow-v2-evidence.md`.
+
 ## Constraints
 
 - **Single responsibility.** A WU does ONE thing. If you cannot describe the WU in a 1-3 sentence `spec` without conjunctions, split it.

@@ -468,7 +468,9 @@ function liveSummary() {
     (!rel.startsWith('skills/third-party/') || name === 'SKILL.md')
   ));
   const commands = countFiles('commands', (name) => name.endsWith('.md'));
-  const hooks = countFiles('hooks', (name) => name.endsWith('.sh') && !name.endsWith('.deprecated.sh'));
+  const bundledHooks = JSON.parse(readText(path.join(ROOT, 'hooks', 'hooks.json'))).hooks;
+  const hooks = countFiles('hooks', (name) => name.endsWith('.sh') && !name.endsWith('.deprecated.sh'))
+    + Object.values(bundledHooks).flat().reduce((total, group) => total + group.hooks.length, 0);
   const rules = countFiles('rules', (name) => name.endsWith('.md'));
   const scripts = countFiles('scripts', (name) => /\.(js|sh|ts)$/.test(name));
 
@@ -486,6 +488,7 @@ function buildPluginJson(sourceManifest) {
     license: sourceManifest.license,
     keywords: sourceManifest.keywords,
     skills: './skills/',
+    hooks: './hooks/hooks.json',
     interface: {
       displayName: 'Telar',
       shortDescription: 'Agentic engineering workflows for Codex.',

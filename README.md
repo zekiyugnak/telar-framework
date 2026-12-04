@@ -1,9 +1,9 @@
 # Telar
 
 > **The agentic engineering framework** — plan, build, review, and ship, with agents.
-> By Zeki Yugnak · v0.18.0 — 51 agents, 133 skills, 24 commands, 4 hooks, 7 rules, 30 scripts
+> By Zeki Yugnak · v0.19.0 — 51 agents, 134 skills, 24 commands, 5 hooks, 7 rules, 36 scripts
 
-Telar is a multi-agent engineering framework for Claude Code and Codex that takes a feature from idea to production — orchestrated planning, adversarial review gates, a persistent knowledge base, cross-model verification, and a new OKF domain-knowledge layer. It spans cross-platform apps end to end: **mobile** (**React Native** & **Flutter**) with deep native integration, **web** (**Astro**, **Next.js**/Tailwind/shadcn, **Vite**/TanStack admin panels), **Rust** service layers, and **desktop** — with stack-aware orchestration, reviewers, and rubrics across every domain.
+Telar is a multi-agent engineering framework for Claude Code, Codex, and Pi that takes a feature from idea to production — orchestrated planning, adversarial review gates, a persistent knowledge base, cross-model verification, and a new OKF domain-knowledge layer. It spans cross-platform apps end to end: **mobile** (**React Native** & **Flutter**) with deep native integration, **web** (**Astro**, **Next.js**/Tailwind/shadcn, **Vite**/TanStack admin panels), **Rust** service layers, and **desktop** — with stack-aware orchestration, reviewers, and rubrics across every domain.
 
 **Config-driven hybrid model roster (v0.13):** assign the best model to each pipeline role — `architect` / `moderator` / `developer` / `reviewer` / `tester` — in `external-tools.yaml`, and mix Claude (Sonnet 5 / Opus 4.8 / Fable 5), **GPT-5.6-sol** (via the Codex adapter) and **Kimi K3** (via a native `kimi` CLI adapter or a generic Anthropic-compatible `compat` adapter) freely. Onboarding a new model is a YAML edit, not a code change; pricing is fail-closed and reviews stay cross-model. Benchmark-tuned defaults: **Sonnet 5 (high)** implements, **Opus 4.8 (high)** escalates on critical work, **Kimi K3** is an opt-in `$0`-marginal cost mode, and review runs **Opus + GPT-5.6-sol** in parallel.
 
@@ -19,7 +19,7 @@ The full reference — every agent, skill, command, and rule, plus the orchestra
 |---|---|
 | [Getting Started](https://zekiyugnak.github.io/telar-framework/getting-started.html) | Install and run your first command |
 | [Agents](https://zekiyugnak.github.io/telar-framework/agents.html) | 51 specialized subagents |
-| [Skills](https://zekiyugnak.github.io/telar-framework/skills.html) | 133 reference modules (incl. 7 vendored third-party) |
+| [Skills](https://zekiyugnak.github.io/telar-framework/skills.html) | 134 reference modules (incl. 7 vendored third-party) |
 | [Commands](https://zekiyugnak.github.io/telar-framework/commands.html) | 24 slash-command workflows |
 | [Rules](https://zekiyugnak.github.io/telar-framework/rules.html) | 7 always-on standards |
 | [Orchestration](https://zekiyugnak.github.io/telar-framework/orchestration.html) | The opt-in pipeline, in depth |
@@ -43,7 +43,7 @@ After installation, restart Claude Code to load the plugin. All commands are nam
 
 ### Codex
 
-Telar also ships a generated Codex plugin from the same repository. Install it from the GitHub marketplace source, not from a local checkout:
+Install the generated Codex plugin from the Telar GitHub marketplace:
 
 ```bash
 # Latest development build
@@ -74,6 +74,23 @@ If you already have a user-level Codex skill with the same name, prefer `@tl-tel
 
 Codex plugin installation is separate from the optional `adapters.codex` entry in `.tl-telar/external-tools.yaml`. The plugin loads Telar into Codex; the adapter lets Telar delegate selected orchestration work to the Codex CLI when explicitly enabled.
 
+### Pi
+
+Install from GitHub with Pi 1.8.0 or later:
+
+```bash
+# Stable release
+pi install git:github.com/zekiyugnak/telar-framework@v0.19.0
+```
+
+For the development channel after Pi support has landed in `develop`:
+
+```bash
+pi install git:github.com/zekiyugnak/telar-framework@develop
+```
+
+Start a new Pi session (or run `/reload`) from your project root and verify with `/telar-status`. Configure native Codex and Gemini in Pi, then run `/telar-orchestrate <request>` or `/telar-review-plan docs/PLAN.md`. Use `/telar-resume` for a paused run. Pi never uses Claude or external model CLI runners. See the [Pi guide](docs/pi.md) for prerequisites and limits, and the [verification contract](docs/workflow-v2-evidence.md) for declared test and browser proof.
+
 ## Quick start
 
 | Goal | Command |
@@ -90,7 +107,7 @@ See the [command reference](https://zekiyugnak.github.io/telar-framework/command
 ## Highlights
 
 - **51 specialized agents** — mobile & native platform experts, native bridges, architecture, security, testing, release, orchestration; a full web stack (Astro/Next.js/Vite-TanStack plus a framework-agnostic React expert and web security/performance/accessibility specialists); Rust services; and desktop (Electron/Tauri).
-- **133 skills** — reusable reference modules, decision frameworks, and ready-to-use feature blueprints for React Native, Flutter, the web stack, and Rust services, plus 7 vendored third-party design skills.
+- **134 skills** — reusable reference modules, decision frameworks, and ready-to-use feature blueprints for React Native, Flutter, the web stack, and Rust services, plus 7 vendored third-party design skills.
 - **🆕 Third-party design skills (new)** — pinned, MIT-licensed copies of [dimensional-drawing](https://github.com/enesozturk/dimensional-drawing) (component spec sheets / redlines, optional motion film) and [design.how](https://github.com/arla6ka/design.how) (extract, audit, document and review a design system in a shipped web app), plus install notes for brand-identity, Awwwards MCP and a warning on oil-ui. See [`third-party/README.md`](third-party/README.md) and the provenance manifest [`third-party/SOURCES.md`](third-party/SOURCES.md).
 - **Two-stage review gates** — requirement compliance and code quality, with adversarial and collaborative reviewers.
 - **🆕 Risk-tiered review (new)** — rigor is front-loaded into the plan (mandatory `data_contracts`/`edge_cases`/`test_plan` per Work Unit, enforced by the plan gate), so implementation review stays fast. The per-WU adversarial roster scales with each WU's `risk_tier` — `trivial`→Code-only, `standard`→Code+Maintainability (UI a11y/perf handled by CI lenses), `critical`→full roster + up-front design gate + human checkpoint. A sensitive-path Security floor (auth/token/payment/migration/…) is never droppable by tier, retries re-review incrementally (sticky-pass), and cross-model review stays always-on when configured.
@@ -115,7 +132,7 @@ See the [command reference](https://zekiyugnak.github.io/telar-framework/command
 | Directory | Contents |
 |-----------|----------|
 | `agents/` | 51 agent definitions |
-| `skills/` | 133 skill modules (incl. `blueprints/`, `orchestration/` and vendored `third-party/`) |
+| `skills/` | 134 skill modules (incl. `blueprints/`, `orchestration/` and vendored `third-party/`) |
 | `commands/` | 24 slash commands |
 | `rules/` | 7 always-on rules |
 | `hooks/` | Session and pre-build hooks |

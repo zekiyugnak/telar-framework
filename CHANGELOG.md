@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-04
+
+### Added
+
+- Native Pi package with `/telar-orchestrate`, `/telar-resume`, `/telar-review-plan`, `/telar-status`, `/telar-prime`, and `/telar-okf`.
+- Pi orchestration uses native Codex and Gemini for design, planning, scoped implementation, and independent review. Work units run sequentially, and failed gates can resume from a local checkpoint. Telar does not stage, commit, or push.
+- Shared verification contract and executable runner for Node tests and observed Playwright interactions on approved disposable fixtures. Pi enforces an opted-in contract during validation and final acceptance; Claude Code and Codex expose the same verifier through their orchestration instructions. Pi checks checkout identity before accepting review and rejects tracked or non-ignored private checkpoints. An opted-in native Pi reviewer can select approved browser actions from real page observations; Claude Code and Codex use executable verification records and a bundled Stop hook to block a completion turn when the final candidate/plan record is missing or stale.
+
+### Changed
+
+- The shared dispatcher refuses external model CLI dispatch and legacy role routing on Pi. Existing Claude Code and Codex paths are unchanged.
+- Release automation synchronizes the Pi package and documentation site versions with the host plugin manifests.
+
 ## [0.18.0] - 2026-11-09
 
 ### Added
