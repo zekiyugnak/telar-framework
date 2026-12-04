@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Getting Started — Telar</title>
-<meta name="description" content="Install Telar and run your first workflow in Claude Code or Codex.">
+<meta name="description" content="Install Telar and run your first workflow in Claude Code, Codex, or Pi.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;650;800;850&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="assets/telar.css">
@@ -37,7 +37,7 @@
   <div class="prose">
     <h2>Requirements</h2>
     <ul>
-      <li><a href="https://www.anthropic.com/claude-code">Claude Code</a> or Codex installed and authenticated.</li>
+      <li><a href="https://www.anthropic.com/claude-code">Claude Code</a>, Codex, or Pi installed and authenticated.</li>
       <li>A React Native or Flutter project (or start a new one with <code>/tl-telar:create-app</code>).</li>
       <li>For simulator automation: Xcode (iOS) and/or Android SDK with an emulator.</li>
     </ul>
@@ -58,6 +58,11 @@ codex plugin add tl-telar@telar
 codex plugin list --marketplace telar</code></pre>
     <p>For the stable <code>main</code> branch, replace <code>--ref develop</code> with <code>--ref main</code>. If the marketplace was already added with another ref, remove <code>tl-telar@telar</code> and the <code>telar</code> marketplace, then add it again with the ref you want.</p>
     <p>Start a new Codex thread and invoke Telar with <code>@tl-telar</code> or bundled skills such as <code>$create-app</code>, <code>$review-plan</code>, and <code>$orchestrate</code>. Plugin installation is separate from the optional <code>adapters.codex</code> setting used for external orchestration delegation.</p>
+
+    <h3>Pi</h3>
+    <p>With Pi 1.8.0 or later, install the stable release from GitHub:</p>
+    <pre><code>pi install git:github.com/zekiyugnak/telar-framework@v0.19.0</code></pre>
+    <p>Open Pi at your project root and run <code>/telar-status</code> to verify the installation. Configure native Codex and Gemini in Pi, then use <code>/telar-orchestrate &lt;request&gt;</code>. See the <a href="https://github.com/zekiyugnak/telar-framework/blob/main/docs/pi.md">Pi guide</a> for the development channel, prerequisites, and limits.</p>
 
     <h2>Quick start</h2>
     <p>In Claude Code, use the slash-command form below. In Codex, use the plugin context with <code>@tl-telar</code> or call the bundled skill names directly, for example <code>$orchestrate</code>.</p>
@@ -108,7 +113,7 @@ codex plugin list --marketplace telar</code></pre>
 </main>
 
 <footer><div class="wrap fl">
-  <span>Telar v0.18.0 — MIT © 2026 Zeki Yugnak</span>
+  <span>Telar v0.19.0 — MIT © 2026 Zeki Yugnak</span>
   <span><a href="https://github.com/zekiyugnak/telar-framework">GitHub</a> · <a href="index.html">Docs home</a></span>
 </div></footer>
 

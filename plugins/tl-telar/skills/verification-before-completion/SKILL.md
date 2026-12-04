@@ -43,7 +43,8 @@ Do not use any of these phrases without fresh verification evidence:
 - **Command output** showing pass: `npm test` output with all tests green, `flutter test` with 0 failures
 - **Build output** showing success: `npx expo export` or `flutter build` completing without errors
 - **Simulator behavior** confirmed: screenshot or description of observed behavior matching expected behavior
-- **Exit code** checked: command exited with code 0
+- **Exit code** checked: command exited with code 0. This proves command execution only, not a required browser outcome.
+- **Interactive browser evidence** for a declared user flow: actual steps and visible assertions on the approved target/build, bound to an acceptance ID. See `skills/orchestration/interactive-e2e-verification.md`. Missing capability or unverified build is `BLOCKED`, not `PASS`.
 
 ### What Does NOT Count as Evidence
 

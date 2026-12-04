@@ -1,0 +1,132 @@
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const { computeReadiness, computePlanWarnings } = require('../scripts/tl-telar-wu-scheduler.js');
+const { classify, resolveRoster } = require('../scripts/tl-telar-reviewer-roster.js');
+export type Unit = {
+  id: string; title: string; spec: string; file_scope: string[]; deps: string[];
+  data_contracts: string[]; edge_cases: string[]; test_plan: string[]; risk_tier: 'trivial' | 'standard' | 'critical';
+};
+export type Plan = { design: string; units: Unit[] };
+export type RunState = {
+  request: string; plan: Plan; phase: 'design' | 'plan' | 'approve' | 'implement' | 'validate' | 'review' | 'final' | 'complete';
+  completed: string[]; current?: string; testArgv: string[]; primary: string; counterpart: string;
+  architect?: string; verifier?: string;
+  verification?: { contractId: string; pendingCandidate?: string; attempts: { candidate: string; status: 'PASS' | 'FAIL' | 'BLOCKED'; attemptId?: string }[] };
+};
+export const maxFileBytes = 24 * 1024;
+
+export function unitReviewers(unit: Unit, model: string): { role: string; rubric: string }[] {
+  return resolveRoster(unit.file_scope, 'web', { riskTier: unit.risk_tier, reviewerModel: model }).reviewers;
+}
+
+export function scopedPath(path: string): boolean {
+  return path.length <= 240 && path.split('/').every(part => /^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(part)
+    && !['node_modules', 'vendor'].includes(part)) && !/(?:^|[/.])(?:secrets?|credentials?|id_rsa|id_ed25519)(?:[./_-]|$)/i.test(path)
+    && !/\.(?:pem|p12|pfx|key|jks|keystore)$/i.test(path);
+}
+
+function record(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+function line(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0 && value.length <= 1000 && !/[\r\n\x00-\x1f]/.test(value);
+}
+function strings(value: unknown): value is string[] { return Array.isArray(value) && value.length <= 12 && value.every(line); }
+function schedulerUnits(plan: Plan) { return plan.units.map(u => ({ id: u.id, deps: u.deps, fileScope: u.file_scope })); }
+
+export function parsePlan(value: unknown): Plan {
+  if (!record(value) || !line(value.design) || !Array.isArray(value.units) || value.units.length < 1 || value.units.length > 8) {
+    throw new Error('The draft must contain a design and 1–8 work units.');
+  }
+  const units = value.units.map((u: unknown): Unit => {
+    if (!record(u) || typeof u.id !== 'string' || !/^WU-\d{3}$/.test(u.id) || !line(u.title) || !line(u.spec)
+      || !strings(u.file_scope) || !u.file_scope.length || !u.file_scope.every(scopedPath) || new Set(u.file_scope).size !== u.file_scope.length
+      || !strings(u.deps) || !strings(u.data_contracts) || !u.data_contracts.length || !strings(u.edge_cases) || !u.edge_cases.length
+      || !strings(u.test_plan) || !u.test_plan.length || (u.risk_tier !== 'trivial' && u.risk_tier !== 'standard' && u.risk_tier !== 'critical')) {
+      throw new Error('Invalid work unit: require exact safe paths, contracts, edge cases, tests, and a risk tier.');
+    }
+    if (u.risk_tier !== 'critical' && classify(u.file_scope, 'web').hasSensitive) throw new Error(`${u.id} requires critical risk tier for sensitive paths.`);
+    return { id: u.id, title: u.title, spec: u.spec, file_scope: u.file_scope, deps: u.deps,
+      data_contracts: u.data_contracts, edge_cases: u.edge_cases, test_plan: u.test_plan, risk_tier: u.risk_tier };
+  });
+  const ids = new Set(units.map(u => u.id));
+  if (ids.size !== units.length || units.some(u => u.deps.some(dep => !ids.has(dep)) || new Set(u.deps).size !== u.deps.length)) {
+    throw new Error('Duplicate work-unit IDs/dependencies or unknown dependency.');
+  }
+  const files = [...new Set(units.flatMap(u => u.file_scope))];
+  if (files.length > 16 || files.some(f => files.some(other => other.startsWith(`${f}/`)))) throw new Error('Work-unit file scopes conflict or exceed 16 files.');
+  const plan = { design: value.design, units };
+  const wus = schedulerUnits(plan);
+  const warnings = computePlanWarnings(wus);
+  if (warnings.length) throw new Error(warnings.join('\n'));
+  computeReadiness({ wus, statusOf: () => 'PENDING', maxParallel: 1 });
+  return plan;
+}
+
+export function renderPlan(state: RunState): string {
+  const list = (key: string, values: string[]) => `- **${key}:**\n${values.map(v => `  - ${v}`).join('\n')}`;
+  return ['# Active Plan', '<!-- owner: pi -->', `<!-- status: ${state.phase === 'complete' ? 'completed' : 'in-progress'} -->`, '', '## User request',
+    state.request.split('\n').map(line => `> ${line}`).join('\n'), '', '## Design', state.plan.design, '', '## Work Units',
+    ...state.plan.units.flatMap(u => [`### ${u.id}: ${u.title}`, `- **spec:** ${u.spec}`, `- **risk_tier:** ${u.risk_tier}`,
+      list('file_scope', u.file_scope), `- **deps:** [${u.deps.join(', ')}]`, list('data_contracts', u.data_contracts),
+      list('edge_cases', u.edge_cases), list('test_plan', u.test_plan), '']), ''].join('\n');
+}
+
+export function parseState(value: unknown): RunState {
+  if (!record(value) || typeof value.request !== 'string' || !value.request.trim() || value.request.length > 8192
+    || !strings(value.testArgv) || !value.testArgv.length || !strings(value.completed)
+    || !line(value.primary) || !line(value.counterpart) || (value.architect !== undefined && !line(value.architect))
+    || (value.verifier !== undefined && !line(value.verifier)) || !['design', 'plan', 'approve', 'implement', 'validate', 'review', 'final', 'complete'].includes(String(value.phase))) {
+    throw new Error('Invalid Pi orchestration checkpoint.');
+  }
+  const state = { ...value, plan: parsePlan(value.plan) } as RunState;
+  if (state.verification !== undefined && (!state.verification || !/^sha256:[a-f0-9]{64}$/.test(state.verification.contractId)
+    || (state.verification.pendingCandidate !== undefined && (typeof state.verification.pendingCandidate !== 'string'
+      || !/^sha256:[a-f0-9]{64}$/.test(state.verification.pendingCandidate)))
+    || !Array.isArray(state.verification.attempts) || state.verification.attempts.length > 32 || state.verification.attempts.some(a =>
+      !a || !/^sha256:[a-f0-9]{64}$/.test(a.candidate) || !['PASS', 'FAIL', 'BLOCKED'].includes(a.status)))) {
+    throw new Error('Invalid workflow verification checkpoint.');
+  }
+  const byId = new Map(state.plan.units.map(u => [u.id, u]));
+  const seen = new Set<string>();
+  for (const id of state.completed) {
+    if (seen.has(id) || !byId.get(id)?.deps.every(dep => seen.has(dep))) throw new Error('Invalid completed work-unit sequence.');
+    seen.add(id);
+  }
+  if ((['validate', 'review'].includes(state.phase) && !state.current)
+    || (state.current !== undefined && (!['implement', 'validate', 'review'].includes(state.phase) || seen.has(state.current)
+      || !byId.get(state.current)?.deps.every(dep => seen.has(dep))))
+    || (['design', 'plan', 'approve'].includes(state.phase) && seen.size)
+    || (['final', 'complete'].includes(state.phase) && seen.size !== byId.size)) throw new Error('Invalid checkpoint phase.');
+  return state;
+}
+
+type Operations = {
+  persist(): Promise<void>; design(): Promise<void>; planReview(): Promise<void>; approve(): Promise<void>;
+  implement(id: string): Promise<void>; validate(id: string): Promise<void>; review(id: string): Promise<void>; final(): Promise<void>;
+};
+export async function advance(state: RunState, io: Operations): Promise<void> {
+  while (state.phase !== 'complete') {
+    switch (state.phase) {
+      case 'design': await io.design(); state.phase = 'plan'; break;
+      case 'plan': await io.planReview(); state.phase = 'approve'; break;
+      case 'approve': await io.approve(); state.phase = 'implement'; break;
+      case 'implement': {
+        if (state.completed.length === state.plan.units.length) { state.phase = 'final'; break; }
+        const { ready } = computeReadiness({ wus: schedulerUnits(state.plan),
+          statusOf: (id: string) => state.completed.includes(id) ? 'COMPLETE' : 'PENDING', maxParallel: 1 });
+        if (!state.current && !ready.length) throw new Error('No dependency-ready work unit.');
+        state.current ??= ready[0];
+        await io.persist();
+        await io.implement(state.current!);
+        state.phase = 'validate';
+        break;
+      }
+      case 'validate': await io.validate(state.current!); state.phase = 'review'; break;
+      case 'review': await io.review(state.current!); state.completed.push(state.current!); delete state.current; state.phase = 'implement'; break;
+      case 'final': await io.final(); state.phase = 'complete'; break;
+    }
+    await io.persist();
+  }
+}
