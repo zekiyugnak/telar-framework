@@ -1,0 +1,16 @@
+{
+  "description": "Check final declared Telar verification before the host ends a completion turn.",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/tl-telar-verification-stop.js\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}
