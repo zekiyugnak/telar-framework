@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Permissioned, read-only external model review: Codex App Server, plus an experimental Gemini provider that is off by default.
+- Risk-based reviewer selection and a `telar-flow` skill describing the Telar flows (Claude Code only for now).
+- Experimental short flow reminder loaded at session start.
+
 ## [0.19.0] - 2026-12-04
 
 ### Added

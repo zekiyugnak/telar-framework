@@ -1,7 +1,7 @@
 # Telar
 
 > **The agentic engineering framework** — plan, build, review, and ship, with agents.
-> By Zeki Yugnak · v0.19.0 — 51 agents, 134 skills, 24 commands, 5 hooks, 7 rules, 36 scripts
+> By Zeki Yugnak · v0.19.0 — 51 agents, 135 skills, 24 commands, 6 hooks, 7 rules, 40 scripts
 
 Telar is a multi-agent engineering framework for Claude Code, Codex, and Pi that takes a feature from idea to production — orchestrated planning, adversarial review gates, a persistent knowledge base, cross-model verification, and a new OKF domain-knowledge layer. It spans cross-platform apps end to end: **mobile** (**React Native** & **Flutter**) with deep native integration, **web** (**Astro**, **Next.js**/Tailwind/shadcn, **Vite**/TanStack admin panels), **Rust** service layers, and **desktop** — with stack-aware orchestration, reviewers, and rubrics across every domain.
 
@@ -107,7 +107,7 @@ See the [command reference](https://zekiyugnak.github.io/telar-framework/command
 ## Highlights
 
 - **51 specialized agents** — mobile & native platform experts, native bridges, architecture, security, testing, release, orchestration; a full web stack (Astro/Next.js/Vite-TanStack plus a framework-agnostic React expert and web security/performance/accessibility specialists); Rust services; and desktop (Electron/Tauri).
-- **134 skills** — reusable reference modules, decision frameworks, and ready-to-use feature blueprints for React Native, Flutter, the web stack, and Rust services, plus 7 vendored third-party design skills.
+- **135 skills** — reusable reference modules, decision frameworks, and ready-to-use feature blueprints for React Native, Flutter, the web stack, and Rust services, plus 7 vendored third-party design skills.
 - **🆕 Third-party design skills (new)** — pinned, MIT-licensed copies of [dimensional-drawing](https://github.com/enesozturk/dimensional-drawing) (component spec sheets / redlines, optional motion film) and [design.how](https://github.com/arla6ka/design.how) (extract, audit, document and review a design system in a shipped web app), plus install notes for brand-identity, Awwwards MCP and a warning on oil-ui. See [`third-party/README.md`](third-party/README.md) and the provenance manifest [`third-party/SOURCES.md`](third-party/SOURCES.md).
 - **Two-stage review gates** — requirement compliance and code quality, with adversarial and collaborative reviewers.
 - **🆕 Risk-tiered review (new)** — rigor is front-loaded into the plan (mandatory `data_contracts`/`edge_cases`/`test_plan` per Work Unit, enforced by the plan gate), so implementation review stays fast. The per-WU adversarial roster scales with each WU's `risk_tier` — `trivial`→Code-only, `standard`→Code+Maintainability (UI a11y/perf handled by CI lenses), `critical`→full roster + up-front design gate + human checkpoint. A sensitive-path Security floor (auth/token/payment/migration/…) is never droppable by tier, retries re-review incrementally (sticky-pass), and cross-model review stays always-on when configured.
@@ -132,7 +132,7 @@ See the [command reference](https://zekiyugnak.github.io/telar-framework/command
 | Directory | Contents |
 |-----------|----------|
 | `agents/` | 51 agent definitions |
-| `skills/` | 134 skill modules (incl. `blueprints/`, `orchestration/` and vendored `third-party/`) |
+| `skills/` | 135 skill modules (incl. `blueprints/`, `orchestration/` and vendored `third-party/`) |
 | `commands/` | 24 slash commands |
 | `rules/` | 7 always-on rules |
 | `hooks/` | Session and pre-build hooks |

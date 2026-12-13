@@ -23,6 +23,9 @@ docs/superpowers/
 # Subagent-driven-development process scratch (ledger + task reports) — local only.
 .superpowers/
 
+# Telar runtime state (run records, project model permissions) — local only.
+.tl-telar/
+
 # macOS Finder metadata.
 .DS_Store
 

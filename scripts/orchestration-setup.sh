@@ -214,6 +214,8 @@ REQUIRED_IGNORES=(
   ".tl-telar/context/wu-*-changes.txt"
   ".tl-telar/context/active-change.txt"
   ".tl-telar/temp/"
+  ".tl-telar/models.json"
+  ".tl-telar/runs/"
   ".claude/worktrees/"
 )
 

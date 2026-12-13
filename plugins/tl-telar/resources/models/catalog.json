@@ -1,0 +1,20 @@
+{
+  "families": {
+    "opus": { "provider": "claude" },
+    "sol": { "provider": "codex", "pattern": "^gpt-(\\d+(?:\\.\\d+)*)-sol$" },
+    "carbon": { "provider": "gemini", "pattern": "^gemini-(\\d+(?:\\.\\d+)*)-carbon$" },
+    "neon": { "provider": "gemini", "pattern": "^gemini-(\\d+(?:\\.\\d+)*)-neon$" },
+    "hydrogen": { "provider": "gemini", "pattern": "^gemini-(\\d+(?:\\.\\d+)*)-hydrogen$" }
+  },
+  "review": {
+    "small": [{ "family": "sol", "effort": "high" }],
+    "normal": [{ "family": "opus", "effort": "high" }],
+    "risky": [{ "family": "opus", "effort": "high" }, { "family": "sol", "effort": "high" }]
+  },
+  "third": {
+    "gemini": { "family": "carbon", "effort": "high" }
+  },
+  "paidPlans": {
+    "gemini": []
+  }
+}
