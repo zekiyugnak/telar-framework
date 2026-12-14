@@ -1,4 +1,4 @@
-# Telar v0.19.0 for Pi
+# Telar v0.20.0 for Pi
 
 Telar uses Pi's own **Codex** (`openai-codex`) and **Gemini** (`google` or `google-vertex`, `gemini-*`) models. It does not use Claude, `codex exec`, Gemini CLI, or other external model runners. This is a policy for Telar commands, not a restriction on unrelated Pi packages or commands.
 
@@ -8,7 +8,7 @@ With [Pi](https://pi.dev/) 1.8.0 or later, choose one channel:
 
 ```bash
 # Stable release (pinned)
-pi install git:github.com/zekiyugnak/telar-framework@v0.19.0
+pi install git:github.com/zekiyugnak/telar-framework@v0.20.0
 
 # Development (after Pi support lands in develop)
 pi install git:github.com/zekiyugnak/telar-framework@develop

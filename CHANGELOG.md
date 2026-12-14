@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-14
+
 ### Added
 
 - Permissioned, read-only external model review: Codex App Server, plus an experimental Gemini provider that is off by default.
