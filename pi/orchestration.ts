@@ -12,6 +12,7 @@ export type RunState = {
   request: string; plan: Plan; phase: 'design' | 'plan' | 'approve' | 'implement' | 'validate' | 'review' | 'final' | 'complete';
   completed: string[]; current?: string; testArgv: string[]; primary: string; counterpart: string;
   architect?: string; verifier?: string;
+  riskRaised?: string[]; // transient: tiers raised to critical when the plan was parsed (shown once, not persisted)
   verification?: { contractId: string; pendingCandidate?: string; attempts: { candidate: string; status: 'PASS' | 'FAIL' | 'BLOCKED'; attemptId?: string }[] };
 };
 export const maxFileBytes = 24 * 1024;
@@ -35,7 +36,9 @@ function line(value: unknown): value is string {
 function strings(value: unknown): value is string[] { return Array.isArray(value) && value.length <= 12 && value.every(line); }
 function schedulerUnits(plan: Plan) { return plan.units.map(u => ({ id: u.id, deps: u.deps, fileScope: u.file_scope })); }
 
-export function parsePlan(value: unknown): Plan {
+// `raised` (optional) collects one visible line per unit whose tier was raised to critical
+// because its file_scope holds a sensitive path. Tiers are only ever raised, never lowered.
+export function parsePlan(value: unknown, raised?: string[]): Plan {
   if (!record(value) || !line(value.design) || !Array.isArray(value.units) || value.units.length < 1 || value.units.length > 8) {
     throw new Error('The draft must contain a design and 1–8 work units.');
   }
@@ -46,9 +49,13 @@ export function parsePlan(value: unknown): Plan {
       || !strings(u.test_plan) || !u.test_plan.length || (u.risk_tier !== 'trivial' && u.risk_tier !== 'standard' && u.risk_tier !== 'critical')) {
       throw new Error('Invalid work unit: require exact safe paths, contracts, edge cases, tests, and a risk tier.');
     }
-    if (u.risk_tier !== 'critical' && classify(u.file_scope, 'web').hasSensitive) throw new Error(`${u.id} requires critical risk tier for sensitive paths.`);
+    let risk_tier = u.risk_tier;
+    if (risk_tier !== 'critical' && classify(u.file_scope, 'web').hasSensitive) {
+      raised?.push(`${u.id}: risk_tier ${risk_tier} → critical (sensitive path in file_scope)`);
+      risk_tier = 'critical';
+    }
     return { id: u.id, title: u.title, spec: u.spec, file_scope: u.file_scope, deps: u.deps,
-      data_contracts: u.data_contracts, edge_cases: u.edge_cases, test_plan: u.test_plan, risk_tier: u.risk_tier };
+      data_contracts: u.data_contracts, edge_cases: u.edge_cases, test_plan: u.test_plan, risk_tier };
   });
   const ids = new Set(units.map(u => u.id));
   if (ids.size !== units.length || units.some(u => u.deps.some(dep => !ids.has(dep)) || new Set(u.deps).size !== u.deps.length)) {
@@ -80,7 +87,9 @@ export function parseState(value: unknown): RunState {
     || (value.verifier !== undefined && !line(value.verifier)) || !['design', 'plan', 'approve', 'implement', 'validate', 'review', 'final', 'complete'].includes(String(value.phase))) {
     throw new Error('Invalid Pi orchestration checkpoint.');
   }
-  const state = { ...value, plan: parsePlan(value.plan) } as RunState;
+  const raised: string[] = [];
+  const state = { ...value, plan: parsePlan(value.plan, raised) } as RunState;
+  if (raised.length) state.riskRaised = raised; else delete state.riskRaised;
   if (state.verification !== undefined && (!state.verification || !/^sha256:[a-f0-9]{64}$/.test(state.verification.contractId)
     || (state.verification.pendingCandidate !== undefined && (typeof state.verification.pendingCandidate !== 'string'
       || !/^sha256:[a-f0-9]{64}$/.test(state.verification.pendingCandidate)))

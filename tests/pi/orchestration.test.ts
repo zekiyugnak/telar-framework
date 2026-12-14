@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { advance, parsePlan, renderPlan, type RunState } from '../../pi/orchestration.ts';
+import { advance, parsePlan, parseState, renderPlan, unitReviewers, type RunState } from '../../pi/orchestration.ts';
 import { resolveRoles } from '../../pi/model-policy.ts';
 
 const unit = (id: string, file: string, deps: string[] = []) => ({ id, title: id, spec: 'Change this project file', file_scope: [file], deps, data_contracts: ['Text file'], edge_cases: ['Empty input'], test_plan: ['Run test'], risk_tier: 'standard' });
@@ -24,10 +24,44 @@ test('rejects cycles and unsafe paths before execution', () => {
   }
 });
 
-test('sensitive paths cannot downgrade a work unit or skip the security lens', async () => {
-  assert.throws(() => parsePlan({ design: 'Change auth', units: [unit('WU-001', 'src/AuthProvider.ts')] }), /critical/);
+test('sensitive paths are raised to critical (visibly), never lowered, and never skip the security lens', async () => {
+  for (const tier of ['standard', 'trivial']) {
+    const raised: string[] = [];
+    const planned = parsePlan({ design: 'Change auth', units: [{ ...unit('WU-001', 'src/AuthProvider.ts'), risk_tier: tier }] }, raised);
+    assert.equal(planned.units[0].risk_tier, 'critical');
+    assert.equal(raised.length, 1);
+    assert.match(raised[0], /WU-001.*critical/);
+    // the raised unit really gets the Security reviewer and the critical roster
+    assert.ok(unitReviewers(planned.units[0], 'opus').some(r => r.role === 'Security'));
+  }
+  // already critical: unchanged, nothing reported
+  const quiet: string[] = [];
   const sensitive = { ...unit('WU-001', 'src/AuthProvider.ts'), risk_tier: 'critical' };
-  assert.equal(parsePlan({ design: 'Change auth', units: [sensitive] }).units[0].risk_tier, 'critical');
+  assert.equal(parsePlan({ design: 'Change auth', units: [sensitive] }, quiet).units[0].risk_tier, 'critical');
+  assert.deepEqual(quiet, []);
+  // never lowered: a critical unit on a non-sensitive path stays critical
+  const keep = { ...unit('WU-001', 'src/a.txt'), risk_tier: 'critical' };
+  assert.equal(parsePlan({ design: 'x', units: [keep] }).units[0].risk_tier, 'critical');
+  // non-sensitive standard stays standard; sign-in paths count as sensitive
+  assert.equal(parsePlan({ design: 'x', units: [unit('WU-001', 'src/a.txt')] }).units[0].risk_tier, 'standard');
+  assert.equal(parsePlan({ design: 'x', units: [unit('WU-001', 'src/SignInScreen.tsx')] }).units[0].risk_tier, 'critical');
+  // the plan call without a collector still works
+  assert.equal(parsePlan({ design: 'x', units: [unit('WU-001', 'src/auth0.ts')] }).units[0].risk_tier, 'critical');
+});
+
+test('a saved plan with a sensitive standard unit is raised when the checkpoint is loaded', () => {
+  const base = { request: 'Change auth', plan: { design: 'Change auth', units: [unit('WU-001', 'src/AuthProvider.ts')] },
+    phase: 'implement', completed: [], testArgv: ['test'], primary: 'openai-codex/a', counterpart: 'google/gemini-b' };
+  const state = parseState(JSON.parse(JSON.stringify(base)));
+  assert.equal(state.plan.units[0].risk_tier, 'critical');
+  assert.equal(state.riskRaised?.length, 1);
+  assert.match(state.riskRaised![0], /WU-001/);
+  // an already-critical saved plan reports nothing
+  const critical = JSON.parse(JSON.stringify(base));
+  critical.plan.units[0].risk_tier = 'critical';
+  assert.equal(parseState(critical).riskRaised, undefined);
+  // the rendered plan shows the raised tier to plan reviewers
+  assert.match(renderPlan(state), /critical/);
 });
 
 test('validation failure stops dependencies and resume validates before reviewing', async () => {

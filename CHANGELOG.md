@@ -12,6 +12,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Risk-based reviewer selection and a `telar-flow` skill describing the Telar flows (Claude Code only for now).
 - Experimental short flow reminder loaded at session start.
 
+### Fixed
+
+- Reviewer roster: a sensitive path (auth, session, token, payment, ...) with no resolvable domain now always gets a Security reviewer (new `general-security-adversarial-rubric.md`). The sensitive-path matcher also recognizes `_` separators, plurals and long forms (`auth_service`, `tokens`, `authentication`, `authorization`), and acronym-led names (`APIToken`, `JWTVerifier`).
+- `tl-telar-cc-features.sh`: an existing but unreadable or untrustworthy config (parse error, several YAML documents, a file where a directory is expected, a non-boolean `enabled`, a non-mapping feature node) never resolves to `active`; the reason is printed. A readable `on_unavailable: block` is still honored. A missing config keeps the documented defaults.
+- `tl-telar-workflow-state.js`: a tracked directory replaced by a same-named file is reported as a change instead of crashing with `ENOTDIR`.
+- Pi orchestration: a work unit whose `file_scope` holds a sensitive path (auth, session, sign-in, token, payment, ...) is now raised to `critical` with a visible notice, for new drafts and for resumed checkpoints, instead of failing the plan. Tiers are only raised, never lowered.
+- `tl-telar-wu-scheduler.js` parsing rules: fenced code blocks are skipped, only a `## ` heading outside a fence closes a work unit, list items must be indented under their field (an unindented first item is not read and warns), and `deps` accept only work-unit ids (`WU-...`).
+- `tl-telar-wu-scheduler.js`: reads the bold `- **file_scope:**` / `- **deps:**` fields of the `active-plan` template, inline `[a, b]` values, `*` bullets, quoted values and `./` prefixes. Unreadable or missing fields now surface in `plan_warnings` (explicit `file_scope: []` is accepted as deliberate) instead of silently becoming empty.
+
 ## [0.19.0] - 2026-12-04
 
 ### Added

@@ -47,7 +47,7 @@ For a given Work Unit (with declared `fileScope`, `dod`, and `diff`):
    - **`trivial`** → **Code** only. (+ a **Security** reviewer if the fileScope trips the sensitive-path floor — see below.)
    - **`standard`** (the default) → **Code** + **Maintainability** + **Security** (only when the sensitive-path floor fires OR the domain is high-stakes backend/rust/desktop) + **BackendCorrectness** (backend/service in scope). UI **a11y / perf / FrontendUX are NOT spawned as LLM reviewers** — their mechanical criteria are covered by the Katman-1 CI lenses (`a11y_command` / `perf_command` / lint in `.tl-telar-thresholds.json`). This is the fast default.
    - **`critical`** → the FULL roster: Code + Maintainability + Security **per in-scope domain** + BackendCorrectness + **FrontendUX** + **Accessibility** (per UI domain) + **Performance** (per perf-sensitive UI domain). Plus the qualitative escalations in the section below.
-   - **Sensitive-path FLOOR (never droppable):** when ANY fileScope path touches auth/authz/session/token/jwt/password/secret/crypto/payment/billing/migration/`.sql`/rls/acl, the resolver forces a **Security** reviewer on EVERY tier — even `trivial`. The tier can thin the discretionary reviewers, never the security floor.
+   - **Sensitive-path FLOOR (never droppable):** when ANY fileScope path touches auth/authz/session/token/jwt/password/secret/crypto/payment/billing/migration/`.sql`/rls/acl, the resolver forces a **Security** reviewer on EVERY tier — even `trivial`. The tier can thin the discretionary reviewers, never the security floor. When the sensitive path resolves to no domain (no path marker and no `--default-domain`), the floor falls back to the domain-agnostic `general-security` reviewer (`resources/rubrics/orchestration/general-security-adversarial-rubric.md`, rule IDs GS1-GS9).
    - Every reviewer carries `model: <resolved reviewer tier>` (default `opus`, from `routing.roles.reviewer`) and its own `rubric` path — use those verbatim.
    - Store Compliance is NOT spawned here; it's reserved for `/tl-telar:release-app`-bound work.
 
@@ -82,8 +82,9 @@ Prompt:
   suggest improvements. You have NO context from previous reviews.
 
   Read the rubric at: <rubric-path from the resolver's `rubric` field for this reviewer>
-  (The resolver selects the domain-correct rubric — generic code, {mobile|web|backend-data|rust}
-  security, backend-correctness, frontend-ux, {mobile|web} accessibility, or {mobile|web}
+  (The resolver selects the domain-correct rubric — generic code, {mobile|web|backend-data|rust|desktop}
+  security, or `general-security-adversarial-rubric.md` when a sensitive path has no resolvable
+  domain, backend-correctness, frontend-ux, {mobile|web} accessibility, or {mobile|web}
   performance. Never substitute a mobile rubric on a web/backend reviewer.)
 
   Apply the criteria. Cite findings with rule IDs.
