@@ -245,6 +245,10 @@ Loop until every WU is COMPLETE:
    are admitted concurrently. Parse its JSON `{ ready, blocked, running, occupied_files, plan_warnings }`.
    - If `plan_warnings` is non-empty, STOP — an ambiguous plan slipped past the
      gate; surface it and have the plan revised (add a dep or split the file).
+     Warning kinds: shared file with no dep ordering; a WU whose `file_scope` is
+     missing/empty/unreadable (write `file_scope: []` only if deliberately empty);
+     a `deps`/`file_scope` value, list line, or spelling the scheduler could not read
+     (so that WU would otherwise run without it) — fix the plan text, do not proceed.
      (Under `--isolate` the scheduler suppresses the shared-file warning by design;
      overlaps are handled by merge-back in step 4, not flagged here.)
    - If `ready` is empty AND `running` is empty AND not all WUs are COMPLETE, STOP and
