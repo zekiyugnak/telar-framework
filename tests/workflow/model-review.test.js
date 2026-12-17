@@ -72,6 +72,14 @@ for (const [name, p] of Object.entries(PROVIDERS)) {
     assert.doesNotMatch(JSON.stringify([out.result, out.record, result, record]), /TOPSECRET/);
   });
 
+  test(`${name}: a staged version different from the working file is not reviewed`, async () => {
+    const repo = project();
+    repo.git('add', 'src/a.js');
+    repo.write('src/a.js', 'module.exports = () => 42;\n');
+    const { result } = await failsBeforeLaunch('input_error', repo);
+    assert.match(result.error, /staged content differs.*src\/a\.js/);
+  });
+
   test(`${name}: runs one turn and returns checked findings`, async () => {
     const findings = [finding(), finding({ file: 'files/src/a.js', line: 1 }), finding({ quote: 'invented();' }), finding({ line: 40 }),
       finding({ file: '../../etc/passwd' }), finding({ quote: ' ' })];

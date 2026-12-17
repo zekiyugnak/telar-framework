@@ -13,10 +13,9 @@ const { reminder } = createRequire(import.meta.url)("../scripts/tl-telar-flow-re
 const root = fileURLToPath(new URL("..", import.meta.url)).replace(/[\\/]$/, "");
 
 const piNote = `In Pi:
-- Roles, default models and review rules: ${root}/skills/telar-flow/SKILL.md. Read it when you delegate work or a change is ready for review. There \${CLAUDE_PLUGIN_ROOT} means ${root}, its select and review commands need --host pi, and GPT models belong to Pi: do not start them through these scripts.
-- When a change is ready, suggest /telar-review to the user: Claude Opus reviews what GPT or Gemini wrote. /telar-review-plan <file> criticizes a plan.
-- If no independent review was possible, tell the user why. Your own reading does not replace it.
-- Do not pick or start a model on an API key yourself; that is the user's choice.`;
+- The active Pi model supervises. Use a task recipe from ${root}/resources/workflow-recipes.json to choose steps; in Light these guide the plan, not a scheduler.
+- For a change suggest /telar-review; for a plan suggest /telar-review-plan <file>. A native GPT review requires ChatGPT OAuth. Authorized agy can review only if its subscription route is verified. No Claude or key-based fallback.
+- When no independent review is possible, report that result; your own reading does not replace it.`;
 
 export function registerFlow(pi: ExtensionAPI) {
   let text: string | undefined;

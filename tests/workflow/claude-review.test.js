@@ -68,6 +68,19 @@ test('Opus reviews code by GPT on a Codex host without any setting or permission
   } finally { userSettings(ALL_ON); }
 });
 
+test('a Pi-hosted runner refuses Claude without opening a provider or naming a fallback', async () => {
+  const result = await opus(project(), {}, { host: 'pi' });
+  assertStopped(result, 'paid_route_blocked', /Claude.*Pi/);
+  assert.deepEqual(result.events, []);
+});
+
+test('a Codex-hosted Claude call needs an explicit credits-off report before sending', async () => {
+  const limits = [{ kind: 'session', percent: 10 }];
+  for (const extra_usage of [undefined, { is_enabled: true }]) {
+    assertStopped(await opus(project(), { usage: { limits, extra_usage } }), 'paid_route_blocked', /credits.*off/);
+  }
+});
+
 test('the child gets no key and can only read its work directory', async () => {
   process.env.CLAUDE_CONFIG_DIR = path.join(SANDBOX, 'claude-config');
   try {
@@ -173,12 +186,15 @@ test('a session that uses a key, or does not say so, is stopped', async () => {
 
 test('usage credits never pay', async () => {
   const usage = (percent, enabled, extra = {}) => ({ limits: [{ kind: 'session', percent, ...extra }], extra_usage: enabled === undefined ? null : { is_enabled: enabled } });
-  for (const open of [usage(99, false), usage(99), usage(79, true), { limits: [{ kind: 'session', percent: 5 }, { kind: 'weekly_scoped', percent: 100, scope: { model: { display_name: 'Sonnet' } } }] }]) {
+  for (const open of [usage(99, false), { limits: [{ kind: 'session', percent: 5 }, { kind: 'weekly_scoped', percent: 100, scope: { model: { display_name: 'Sonnet' } } }], extra_usage: { is_enabled: false } }]) {
     const { result } = await opus(project(), { usage: open });
     assert.equal(result.status, 'ok', `${JSON.stringify(open)} ${result.error}`);
   }
-  for (const closed of [usage(100, false), usage(80, true), null, { limits: [], extra_usage: null }, { limits: null, extra_usage: { is_enabled: true } }, usage(undefined, false), usage(100, false, { scope: { model: { display_name: 'Opus' } } })]) {
+  for (const closed of [usage(100, false), { limits: [], extra_usage: { is_enabled: false } }, usage(undefined, false), usage(100, false, { scope: { model: { display_name: 'Opus' } } })]) {
     assertStopped(await opus(project(), { usage: closed }), 'quota', /quota/);
+  }
+  for (const closed of [usage(80, true), usage(80), null, { limits: [], extra_usage: null }, { limits: null, extra_usage: { is_enabled: true } }]) {
+    assertStopped(await opus(project(), { usage: closed }), 'paid_route_blocked', /credits.*off/);
   }
   const limit = (info) => [{ type: 'rate_limit_event', rate_limit_info: info }];
   for (const info of [{ status: 'rejected', errorCode: 'credits_required' }, { status: 'allowed_warning', overageEnabled: true }]) {
@@ -194,7 +210,7 @@ test('Fable is asked only when the account shows that credits are off', async ()
   for (const open of [usage(10, { extra_usage: { is_enabled: true } }), usage(10, { extra_usage: {} }), usage(10, { extra_usage: null }), usage(10), null]) {
     for (const options of [{ family: 'fable' }, { model: 'fable' }]) {
       const stopped = await opus(project(), { usage: open }, options);
-      assertStopped(stopped, 'paid_route_blocked', /usage credits could pay for fable/);
+      assertStopped(stopped, 'paid_route_blocked', /usage credits.*off/);
       assert.deepEqual(stopped.result.sentFiles, []);
     }
   }
@@ -242,7 +258,7 @@ test('a hanging turn ends at the deadline and leaves no process', async () => {
 // --- Who may be started ----------------------------------------------------------------------------
 
 test('a host never starts its own models, and Claude takes over', async () => {
-  for (const host of ['codex', 'pi']) {
+  for (const host of ['codex']) {
     const own = await run(project(), {}, { host, family: 'sol', writer: 'claude' });
     assert.deepEqual([own.result.errorClass, own.events, own.result.fallback.family], ['host_model', [], 'opus']);
     const same = await run(project(), {}, { host, family: 'sol' });
@@ -250,6 +266,11 @@ test('a host never starts its own models, and Claude takes over', async () => {
     const next = await run(project(), {}, { host, writer: 'claude' });
     assert.deepEqual([next.result.model.family, next.result.skipped.map(({ errorClass }) => errorClass)], ['carbon', ['host_model']], next.result.error);
   }
+  const ownPi = await run(project(), {}, { host: 'pi', family: 'sol', writer: 'claude' });
+  assert.deepEqual([ownPi.result.errorClass, ownPi.events, ownPi.result.fallback], ['host_model', [], undefined]);
+  const agy = await run(project(), {}, { host: 'pi', family: 'carbon', writer: 'sol' });
+  assert.deepEqual([agy.result.errorClass, agy.prompts, agy.result.sentFiles, agy.result.fallback], ['paid_route_blocked', [], [], undefined]);
+  assert.match(agy.result.error, /proof of the active agy subscription route/);
   const nobody = await run(project(NO_SETTINGS));
   assert.deepEqual([nobody.result.fallback.family, nobody.events], ['opus', []]);
 });
@@ -319,9 +340,11 @@ test('code by others gets a fresh agent of the host, which needs no setting', ()
   userSettings(null);
   try {
     for (const host of ['codex', 'pi']) {
-      assert.deepEqual(reviewers(null, { host, writer: 'claude' }), [['sol', 'agent']]);
-      assert.deepEqual(reviewers(null, { host, writer: 'claude', risk: 'risky' }), [['opus', 'script'], ['sol', 'agent']]);
-      assert.deepEqual(reviewers(null, { host, writer: 'claude', risk: 'risky', third: 'carbon' }), [['opus', 'script'], ['sol', 'agent']], 'carbon stays off');
+      const local = [['sol', 'agent']];
+      const risky = host === 'codex' ? [['opus', 'script'], ...local] : local;
+      assert.deepEqual(reviewers(null, { host, writer: 'claude' }), local);
+      assert.deepEqual(reviewers(null, { host, writer: 'claude', risk: 'risky' }), risky);
+      assert.deepEqual(reviewers(null, { host, writer: 'claude', risk: 'risky', third: 'carbon' }), risky, 'carbon stays off');
     }
   } finally { userSettings(ALL_ON); }
 });
@@ -330,10 +353,10 @@ test('Claude and agents of the host get every rubric, the others the security on
   const on = (host, options) => choose(ALLOW_ALL, { host, writer: 'claude', paths: ['supabase/migrations/x.sql'], ...options }).rubrics;
   const { opus: all, sol: security } = on('claude');
   assert.ok(all.length > security.length && security.length > 0);
-  for (const host of ['codex', 'pi']) {
-    assert.deepEqual(on(host, { third: 'fable' }), { opus: all, sol: all, fable: all });
-    assert.deepEqual(on(host, { writer: 'sol' }), { opus: all, carbon: security });
-  }
+  assert.deepEqual(on('codex', { third: 'fable' }), { opus: all, sol: all, fable: all });
+  assert.deepEqual(on('codex', { writer: 'sol' }), { opus: all, carbon: security });
+  assert.deepEqual(on('pi', { third: 'fable' }), { sol: all, carbon: all });
+  assert.deepEqual(on('pi', { writer: 'sol' }), { carbon: all });
 });
 
 test('without --host nothing changes, and a wrong host is refused', () => {

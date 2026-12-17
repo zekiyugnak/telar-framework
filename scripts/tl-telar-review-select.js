@@ -73,6 +73,28 @@ function select({ risk, writer, defaultDomain, third, host = 'claude', paths, mo
     return found && { family: found.family, effort: found.effort };
   };
 
+  if (host === 'pi') {
+    const preferred = resolveRole(models, 'reviewer', { exclude: author }).candidates;
+    const defaults = ['sol', 'carbon'].flatMap(family => resolveRole(models, 'reviewer', { choice: { family }, exclude: author }).candidates);
+    const requested = thirdFamily ? resolveRole(models, 'thirdReviewer', { choice: { family: thirdFamily }, exclude: author }).candidates : [];
+    const chosen = new Map();
+    for (const { family, effort, problem } of [...preferred, ...defaults, ...requested]) {
+      const provider = providerOf(family);
+      if (provider === author || !['codex', 'gemini'].includes(provider) || chosen.has(provider)) continue;
+      if (provider !== 'codex' && problem) {
+        if (!skipped.some(item => item.family === family)) skipped.push({ family, errorClass: problem.errorClass, error: problem.message });
+        continue;
+      }
+      chosen.set(provider, { family, effort, via: provider === 'codex' ? 'agent' : 'script' });
+    }
+    const reviewers = [...chosen.values()].slice(0, level === 'risky' ? 2 : 1);
+    if (!reviewers.length) warnings.push('no_independent_review: no eligible other family is configured for Pi');
+    else if (level === 'risky' && reviewers.length < 2) warnings.push('no_second_family: only one independent family is configured for Pi');
+    const roster = resolveRoster(paths, defaultDomain, { riskTier: ROSTER_TIERS[level] }).reviewers;
+    const rubrics = Object.fromEntries(reviewers.map(({ family }) => [family, [...new Set(roster.map(({ rubric }) => rubric))]]));
+    return { risk: level, raised: level !== risk, reviewers, rubrics, skipped, warnings };
+  }
+
   const { claudeDefault, domains: claudeDomains } = catalog.roles.reviewer;
   const opus = parseModel(claudeDefault); // not configurable: it is what makes the other rules safe
   const reviewer = resolveRole(models, 'reviewer', { exclude: author });

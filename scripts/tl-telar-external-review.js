@@ -44,9 +44,6 @@ function openReview(root, { base, paths: asked }) {
   for (const name of paths) {
     if (!changed([name]).length && !list(['ls-files', '-z'], [name]).length) throw inputError(`--paths ${name} matches no file that git knows here; patterns such as *.js are not supported`);
   }
-  const staged = new Set(list(['diff', '--cached', ...NAMES]));
-  const mixed = list(['diff', ...NAMES]).filter((name) => staged.has(name));
-  if (mixed.length) throw inputError(`the staged content differs from the working file, and only the working file would be reviewed; stage or unstage it, then dispatch again: ${mixed.join(', ')}`);
   if (!base && !changed(paths).length) throw inputError('there is no uncommitted work to review; name the commit where the work unit started with --base');
   const warnings = [];
   if (!base) warnings.push('without --base only uncommitted work was reviewed, not the commits of this work unit');

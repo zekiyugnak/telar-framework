@@ -37,9 +37,9 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_telar.sh"
 
 # The Claude CLI. Overridable for tests via CLAUDE_ADAPTER_CMD (COMPAT_CLI_CMD honored for parity).
 CLAUDE_CMD="${CLAUDE_ADAPTER_CMD:-${COMPAT_CLI_CMD:-claude}}"
-# Autonomous-edit permission flag for headless implement (see compat.sh VERIFY note).
-PERM_FLAG="--permission-mode"
-PERM_MODE="bypassPermissions"
+# Match the account probe's isolation: project or user settings must not change the verified payment route.
+# Restricted mode confines file tools to the worktree and refuses bypassPermissions.
+RUN_FLAGS=(--restricted --safe-mode --strict-mcp-config --no-session-persistence --disallowedTools 'mcp__*')
 
 # The whole environment of every `claude` call. USER is needed for the sign-in in the macOS keychain.
 CLEAN_ENV=(env -i)
@@ -76,24 +76,17 @@ has_subscription() {
 }
 
 # Asks the provider of the shared runner how a call would be paid. Prints "ok" or the refusal as JSON.
-# Arguments: provider file, claude command, directory of the call, model, reporting name. No apostrophes in here.
+# Arguments: provider file, claude command, directory of the call, reporting name. No apostrophes in here.
 PAID_CHECK='
-const [file, program, cwd, model, tool] = process.argv.slice(1);
+const [file, program, cwd, tool] = process.argv.slice(1);
 // Ending this process also ends the claude process that it started.
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => process.exit(1));
-const SET_MODEL = "Set the model to opus or sonnet (adapters.claude.model in .tl-telar/external-tools.yaml, or --model), or turn usage credits off in the settings of the Claude account";
 
-function problem({ quota, models }) {
-  const { allowed, credits, creditModels } = quota;
+function problem({ quota }) {
+  const { allowed, credits } = quota;
   if (credits === true) return "usage credits are on for this Claude account and could pay for this call, because the plan limit cannot be watched while Claude works here. Turn usage credits off in the settings of the Claude account, then try again";
   if (credits !== false) return "claude /usage does not say whether usage credits are off, so they could pay for this call. Run /usage in Claude Code and check that it shows the limits of the plan and that usage credits are off; update Claude Code if it shows nothing, then try again";
   if (allowed !== true) return "claude /usage does not confirm that the plan covers this call, so it could be billed by use. Run /usage in Claude Code and check that it shows the limits of the plan, then try again";
-  if (!creditModels.length) return undefined;
-  // The account does not say that credits are off, and they can pay for some models from the start.
-  // A name can be a family or a full model name. One that shows no family could be such a model.
-  const name = model.toLowerCase();
-  if (!name) return `No model is set, and usage credits could pay for the default model. ${SET_MODEL}`;
-  if (creditModels.some((family) => name.includes(family)) || !models.some((entry) => name.includes(entry.name))) return `usage credits could pay for ${model} from the start. ${SET_MODEL}`;
   return undefined;
 }
 
@@ -112,7 +105,7 @@ check().catch((error) => `the check of the Claude account failed: ${error.messag
 # directory of the real call. Call after the arguments were checked. The check gets no key either.
 require_subscription() {
   local answer
-  answer="$("${CLEAN_ENV[@]}" node -e "$PAID_CHECK" -- "$TELAR_SCRIPTS/providers/claude-cli.js" "$CLAUDE_CMD" "$1" "${XT_MODEL:-}" "$CLAUDE_TOOL_NAME" 2>/dev/null)" || answer=""
+  answer="$("${CLEAN_ENV[@]}" node -e "$PAID_CHECK" -- "$TELAR_SCRIPTS/providers/claude-cli.js" "$CLAUDE_CMD" "$1" "$CLAUDE_TOOL_NAME" 2>/dev/null)" || answer=""
   if [[ "$answer" == "ok" ]]; then return 0; fi
   if [[ -z "$answer" ]]; then
     answer="{\"error_type\":\"paid_route_blocked\",\"tool\":\"$CLAUDE_TOOL_NAME\",\"detail\":\"it could not be checked how this call would be paid, so nothing was sent; check that node is installed and that the Telar plugin is complete\"}"
@@ -193,7 +186,7 @@ run_claude() {
   ( cd "$workdir" && \
     safe_invoke "$timeout_secs" "$stdout_file" "$stderr_file" \
       "${CLEAN_ENV[@]}" bash -c 'prompt="$1"; shift; exec "$@" <"$prompt"' _ \
-      "$prompt_file" "$CLAUDE_CMD" -p --output-format json "$@" \
+      "$prompt_file" "$CLAUDE_CMD" -p --output-format json "${RUN_FLAGS[@]}" "$@" \
   ) || exit_code=$?
   return "$exit_code"
 }
@@ -215,7 +208,7 @@ cmd_implement() {
 
   local tmp_dir; tmp_dir="$(create_secure_tmp)"
   local stdout_file="${tmp_dir}/stdout.json" stderr_file="${tmp_dir}/stderr.log"
-  cp"$XT_PROMPT_FILE" "$tmp_dir/prompt.md"
+  cp "$XT_PROMPT_FILE" "$tmp_dir/prompt.md"
 
   local model_flags=()
   [[ -n "${XT_MODEL:-}" ]] && model_flags+=(--model "$XT_MODEL")
@@ -223,7 +216,7 @@ cmd_implement() {
   local start_time; start_time="$(date +%s)"
   local exit_code=0
   run_claude "$XT_WORKTREE" "$XT_TIMEOUT" "$stdout_file" "$stderr_file" "$tmp_dir/prompt.md" \
-    "$PERM_FLAG" "$PERM_MODE" "${model_flags[@]+"${model_flags[@]}"}" || exit_code=$?
+    --permission-mode acceptEdits "${model_flags[@]+"${model_flags[@]}"}" || exit_code=$?
   local duration=$(( $(date +%s) - start_time ))
 
   mkdir -p "$LOG_DIR"
@@ -292,9 +285,9 @@ cmd_review() {
 
   local start_time; start_time="$(date +%s)"
   local exit_code=0
-  # Review is read-only: plan permission mode, no autonomous edits.
+  # The review is prompt-only; it needs no built-in file or execution tools.
   run_claude "$scratch" "$XT_TIMEOUT" "$stdout_file" "$stderr_file" "$tmp_dir/prompt.md" \
-    "$PERM_FLAG" "plan" "${model_flags[@]+"${model_flags[@]}"}" || exit_code=$?
+    --permission-mode plan --tools '' "${model_flags[@]+"${model_flags[@]}"}" || exit_code=$?
   local duration=$(( $(date +%s) - start_time ))
 
   mkdir -p "$LOG_DIR"

@@ -1,6 +1,6 @@
 /**
  * /telar-review: the review of one change by the rules of the light flow. The shared selector names the reviewers.
- * Claude and Gemini run through the shared review script; a GPT reviewer is a fresh request to Pi's own model.
+ * Gemini runs through the shared review script; a GPT reviewer is a fresh request to Pi's OAuth model.
  * Starts no model that may be billed by use, and says plainly when nobody could review.
  */
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
@@ -10,13 +10,17 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { agrees, createAsk, piModels, runScript, tell, type PiModel } from "./external-model.ts";
+import { agrees, createAsk, piModels, requirePiRoutes, runScript, tell, type PiModel } from "./external-model.ts";
 import { modelFamily, modelLabel, paidRoute } from "./model-policy.ts";
 
 const packageRequire = createRequire(import.meta.url);
 const { select } = packageRequire("../scripts/tl-telar-review-select.js");
 const { loadModels } = packageRequire("../scripts/tl-telar-models.js");
-const { resolveModel, parseJson } = packageRequire("../scripts/tl-telar-model-run.js");
+const { resolveModel } = packageRequire("../scripts/tl-telar-model-run.js");
+const { parseFindings, checkQuote } = packageRequire("../scripts/tl-telar-model-review.js") as {
+  parseFindings: (text: string) => Finding[];
+  checkQuote: (finding: Finding, files: Map<string, string>) => CheckedFinding;
+};
 const { gitRoot, resolveBase, requireLocal, checkPath, collectPackage } = packageRequire("../scripts/tl-telar-review-package.js");
 const catalog = packageRequire("../resources/models/catalog.json");
 const schema = packageRequire("../resources/schemas/review-result.schema.json");
@@ -28,8 +32,9 @@ Pass risky for auth, permissions, money, data or migrations; a sensitive file na
 const risks = ["normal", "risky", "small"];
 const maxPrompt = 400_000;
 
-type Finding = { file: string; line: number; quote: string; problem: string; trigger_scenario?: string; severity?: string; evidence?: string };
-type Outcome = { family: string; planned: string; findings?: Finding[]; complete?: boolean; unseen?: string[]; error?: string; warnings?: string[] };
+type Finding = { file: string; line: number; quote: string; problem: string; trigger_scenario: string; severity: string; confidence: string };
+type CheckedFinding = Finding & { evidence: "quoted" | "unverified" };
+type Outcome = { family: string; planned: string; findings?: CheckedFinding[]; complete?: boolean; unseen?: string[]; error?: string; warnings?: string[] };
 type Reviewer = { family: string; effort: string; role?: string; via: "agent" | "script" };
 /** What no reviewer sees, or not completely; from collectPackage. */
 type Gaps = { omitted: { path: string }[]; notReviewed: { path: string }[]; notRequested: string[] };
@@ -38,30 +43,17 @@ type Job = {
   rubrics: Record<string, string[]>; change: { intent: string; patch: string; files: Map<string, string> } & Gaps;
 };
 
-const opus: Reviewer = { family: "opus", effort: "high", via: "script" };
 const messageOf = (error: unknown) => error instanceof Error ? error.message : "unexpected error";
 const unseenPaths = ({ omitted, notReviewed, notRequested }: Gaps) => [...[...omitted, ...notReviewed].map(({ path }) => path), ...notRequested];
 const listed = (paths: string[]) => `${paths.slice(0, 20).join(", ")}${paths.length > 20 ? `, … (${paths.length} files)` : ""}`;
 
-async function scriptReview(pi: ExtensionAPI, job: Job, { family, role }: Reviewer, planned = family): Promise<Outcome> {
-  const result = await runScript(pi, [reviewScript, "--host", "pi", "--family", family, "--writer", job.writer, "--risk", job.risk, "--base", job.base, "--intent", job.intentFile,
-    ...(role ? ["--role", role] : []), ...job.paths.flatMap(path => ["--paths", path]), ...(job.rubrics[planned] ?? []).flatMap(path => ["--rubric", path])],
+async function scriptReview(pi: ExtensionAPI, job: Job, { family, role, effort }: Reviewer): Promise<Outcome> {
+  const result = await runScript(pi, [reviewScript, "--host", "pi", "--family", family, "--effort", effort, "--writer", job.writer, "--risk", job.risk, "--base", job.base, "--intent", job.intentFile,
+    ...(role ? ["--role", role] : []), ...job.paths.flatMap(path => ["--paths", path]), ...(job.rubrics[family] ?? []).flatMap(path => ["--rubric", path])],
   { cwd: job.root, signal: job.signal });
-  const { findings, complete, warnings = [], errorClass, error, fallback } = result;
-  if (result.status === "ok") return { family, planned, findings, complete, unseen: unseenPaths({ ...job.change, ...result }), warnings };
-  // The runner names the Claude model that takes over. It is tried once, and never through another route.
-  if (fallback?.family && fallback.family !== family && !job.signal.aborted) {
-    const next = await scriptReview(pi, job, { family: fallback.family, effort: fallback.effort, via: "script" }, planned);
-    return { ...next, warnings: [`${family} did not review (${errorClass}): ${error}`, ...warnings, ...next.warnings ?? []] };
-  }
-  return { family, planned, error: `${errorClass}: ${error}`, warnings };
-}
-
-/** A fresh Opus takes the place of a model of Pi that cannot or may not review, once. An optional third reviewer is left out instead. */
-async function opusInstead(pi: ExtensionAPI, job: Job, { family, role }: Reviewer, reason: string): Promise<Outcome> {
-  if (role || job.signal.aborted) return { family, planned: family, error: reason };
-  const next = await scriptReview(pi, job, opus, family).catch((error): Outcome => ({ family: opus.family, planned: family, error: messageOf(error) }));
-  return { ...next, warnings: [`${family} did not review: ${reason}`, ...next.warnings ?? []] };
+  const { findings, complete, warnings = [], errorClass, error } = result;
+  if (result.status === "ok") return { family, planned: family, findings, complete, unseen: unseenPaths({ ...job.change, ...result }), warnings };
+  return { family, planned: family, error: `${errorClass}: ${error}`, warnings };
 }
 
 /** The newest model of the family that Pi runs on a sign-in. Throws when there is none. */
@@ -82,28 +74,24 @@ async function nativeReview(pi: ExtensionAPI, ctx: ExtensionCommandContext, job:
   ].join("\n\n");
   const data = JSON.stringify({ intent, patch, files: Object.fromEntries(files) });
   if (data.length > maxPrompt) throw new Error("the change is too large for one request; pass paths to narrow it");
-  const answer = parseJson(await createAsk(pi, ctx, job.root, new Set())(model, system, data,
+  const findings = parseFindings(await createAsk(pi, ctx, job.root)(model, system, data,
     { signal: job.signal, timeout: 540_000, maxTokens: 16_384, effort }));
-  if (!Array.isArray(answer?.findings) || answer.findings.some((f: Finding) => typeof f?.file !== "string" || typeof f.problem !== "string" || typeof f.quote !== "string")) {
-    throw new Error("the answer does not match the schema");
-  }
   const unseen = unseenPaths(job.change);
-  return { family, planned: family, complete: !unseen.length, unseen,
-    findings: answer.findings.map((f: Finding) => ({ ...f, evidence: f.quote.trim() && files.get(f.file)?.includes(f.quote) ? "quoted" : "unverified" })) };
+  return { family, planned: family, complete: !unseen.length, unseen, findings: findings.map(finding => checkQuote(finding, files)) };
 }
 
 function describe({ family, planned, findings, complete, error }: Outcome): string {
   if (!findings) return `${planned}: NOT REVIEWED · ${error}`;
   const name = family === planned ? family : `${family} (instead of ${planned})`;
   return [`${name}: ${findings.length} finding(s)${complete ? "" : " · incomplete: part of the change was not reviewed"}`,
-    ...findings.map(f => `- [${f.severity ?? "?"}] ${f.file}:${f.line} ${f.problem}${f.trigger_scenario ? ` Scenario: ${f.trigger_scenario}` : ""}${f.evidence === "unverified" ? " (unverified: the quote is not at that line)" : ""}`)].join("\n");
+    ...findings.map(f => `- [${f.severity ?? "?"}] ${f.file}:${f.line} ${f.problem}${f.trigger_scenario ? ` Scenario: ${f.trigger_scenario}` : ""}${f.evidence === "unverified" ? " (unverified: could not confirm the quote near the cited line)" : ""}`)].join("\n");
 }
 
 export function registerChangeReview(pi: ExtensionAPI) {
   let running: AbortController | undefined;
   pi.on("session_shutdown", () => { running?.abort(); });
   pi.registerCommand("telar-review", {
-    description: "Review a change with the reviewers for its risk; Claude Opus reviews what GPT or Gemini wrote",
+    description: "Review a change with an eligible independent family; no Claude or paid fallback on Pi",
     handler: async (args, ctx) => {
       if (!ctx.hasUI || running || !ctx.isIdle()) {
         tell(ctx, "A review needs an idle interactive or RPC session.", "warning");
@@ -118,6 +106,8 @@ export function registerChangeReview(pi: ExtensionAPI) {
         try { parsed = parseArgs({ args: args.trim() ? args.trim().split(/\s+/) : [], allowPositionals: true, options: { risk: text, base: text, writer: text, third: text } }); }
         catch { throw new Error(usage); }
         const { values, positionals } = parsed;
+        if (!ctx.model) throw new Error("Select native Codex with ChatGPT OAuth in /model.");
+        requirePiRoutes(ctx, [ctx.model]);
         const own = modelFamily(ctx.model);
         const writer = values.writer ?? own?.toLowerCase();
         if (!writer || (values.risk && !risks.includes(values.risk))) throw new Error(usage);
@@ -148,7 +138,7 @@ export function registerChangeReview(pi: ExtensionAPI) {
             const mayRead = own === "Codex" || models.allow.codex.includes("read") || await agrees(ctx, [
               `Send this change to ${modelLabel(model)} for a review?`,
               `Your active model is not a GPT model, and the project does not allow Codex to read its code. Files: ${listed(names)}`,
-              `No: ${reviewer.role ? "this reviewer is left out" : "Claude Opus reviews instead"}. To allow it for good, write {"allow":{"codex":["read"]}} to .tl-telar/models.json.`].join("\n"));
+              'No: this reviewer is left out. To allow it for good, write {"allow":{"codex":["read"]}} to .tl-telar/models.json.'].join("\n"));
             native.set(reviewer, mayRead ? model : "the project does not allow Codex to read its code, and you did not agree to send it");
           } catch (error) { native.set(reviewer, messageOf(error)); }
         }
@@ -156,15 +146,13 @@ export function registerChangeReview(pi: ExtensionAPI) {
         intentPath = join(root, intentFile);
         await mkdir(dirname(intentPath), { recursive: true });
         await writeFile(intentPath, intent, { mode: 0o600, flag: "wx" });
-        ctx.ui.notify(`Telar review started: ${names.length} file(s), risk ${chosen.risk}, reviewers ${chosen.reviewers.map(reviewer => typeof native.get(reviewer) === "string" && !reviewer.role ? `opus (instead of ${reviewer.family})` : reviewer.family).join(" and ")}. This can take 10 minutes.`, "info");
+        if (chosen.reviewers.length) ctx.ui.notify(`Telar review started: ${names.length} file(s), risk ${chosen.risk}, reviewers ${chosen.reviewers.map(({ family }) => family).join(" and ")}. This can take 10 minutes.`, "info");
         const job: Job = { root, signal: controller.signal, writer, risk: chosen.risk, base, paths, intentFile, rubrics: chosen.rubrics, change };
         const outcomes = await Promise.all(chosen.reviewers.map(async (reviewer): Promise<Outcome> => {
           const model = native.get(reviewer);
-          if (typeof model === "string") return opusInstead(pi, job, reviewer, model);
+          if (typeof model === "string") return { family: reviewer.family, planned: reviewer.family, error: model };
           try { return await (model ? nativeReview(pi, ctx, job, reviewer, model) : scriptReview(pi, job, reviewer)); }
-          catch (error) {
-            return model ? opusInstead(pi, job, reviewer, messageOf(error)) : { family: reviewer.family, planned: reviewer.family, error: messageOf(error) };
-          }
+          catch (error) { return { family: reviewer.family, planned: reviewer.family, error: messageOf(error) }; }
         }));
 
         const done = outcomes.filter(({ findings }) => findings);
@@ -180,7 +168,7 @@ export function registerChangeReview(pi: ExtensionAPI) {
           ...[...notes].map(note => `Note: ${note}`),
           done.length ? "Check every finding against the code before you fix it. No findings does not mean no bugs. At most 2 rounds." : "Tell the user the reason. Do not review the change yourself instead.",
         ].join("\n\n") });
-        ctx.ui.notify(`Telar review: ${summary}${done.length ? "" : ` ${outcomes.map(({ planned, error }) => `${planned}: ${error}`).join("; ")}`}`, done.length === outcomes.length && !partial.length ? "info" : done.length ? "warning" : "error");
+        ctx.ui.notify(`Telar review: ${summary}${done.length ? "" : ` ${outcomes.map(({ planned, error }) => `${planned}: ${error}`).join("; ")}`}`, done.length > 0 && done.length === outcomes.length && !partial.length ? "info" : done.length ? "warning" : "error");
       } catch (error) {
         ctx.ui.notify(`Review not done. ${messageOf(error)}`, "error");
       } finally {

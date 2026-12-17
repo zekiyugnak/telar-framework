@@ -16,6 +16,8 @@ useWhen:
 
 Defaults, not rules: you supervise and decide the details, and you and the owner can override each of them. Claude alone can fill every role; all other providers are optional. Without `~/.telar/models.json`, use the last column and skip the ask, write and review commands; select still names the rubrics for Opus.
 
+For each task, choose a workflow recipe from `${CLAUDE_PLUGIN_ROOT}/resources/workflow-recipes.json` and state its steps in the plan or handoff. Tasks in one plan can use different recipes. In Light the steps guide the supervisor; a recipe does not remove any required approval or review.
+
 | Role | Default | Without the external model |
 |---|---|---|
 | Supervisor | the model the owner chose | |

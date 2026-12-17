@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
-const { checkSecretName, findSecretText, decodeText } = require('../../scripts/tl-telar-review-package');
+const { checkSecretName, findSecretText, decodeText, collectPackage } = require('../../scripts/tl-telar-review-package');
 const harness = require('./fixtures/review-harness');
 
 const { project, run, finding } = harness;
@@ -218,6 +218,53 @@ test('the package holds the intent, the whole change and the requested context',
     assert.equal(fs.readFileSync(path.join(target.dir, name), 'utf8'), fs.readFileSync(path.join(repo.dir, name), 'utf8'), name);
   }
   assert.deepEqual(out.result.notRequested, []);
+});
+
+test('collectPackage never reads an ignored replacement for a staged deletion', (t) => {
+  const repo = project();
+  const name = 'src/context.js';
+  const canary = 'SYNTHETIC_IGNORED_REPLACEMENT';
+  const options = { base: 'HEAD', paths: [], context: [], intent: 'Review the change.' };
+  repo.write('.git/info/exclude', `/${name}\n`);
+  repo.git('rm', '-q', '--', name);
+
+  const deletion = collectPackage(repo.dir, { ...options, paths: [name] });
+  assert.deepEqual(deletion.sentFiles, [name]);
+  assert.equal(deletion.files.size, 0);
+  assert.match(deletion.patch, /deleted file mode[\s\S]*-const context = true;/);
+
+  repo.write(name, `${canary}\n`);
+  assert.equal(repo.git('ls-files', '--others', '--exclude-standard', '--', name), '');
+  const { mock } = t.mock.method(fs, 'openSync');
+  const scoped = collectPackage(repo.dir, { ...options, paths: ['src/a.js'] });
+  assert.deepEqual(scoped.sentFiles, ['src/a.js']);
+  assert.ok(scoped.notRequested.includes(name));
+  for (const selection of [{}, { paths: [name] }, { paths: ['src/a.js'], context: [name] }]) {
+    assert.throws(() => collectPackage(repo.dir, { ...options, ...selection }), (error) => {
+      assert.equal(error.errorClass, 'input_error');
+      assert.match(error.message, /^src\/context\.js is staged for deletion.*working-tree replacement/);
+      assert.ok(!error.message.includes(canary));
+      return true;
+    });
+  }
+  assert.ok(!mock.calls.some(({ arguments: [file] }) => file === path.join(repo.dir, name)), 'the replacement was opened');
+});
+
+test('collectPackage never reads an ignored replacement for a committed deletion against an earlier base', (t) => {
+  const repo = project();
+  const base = repo.git('rev-parse', 'HEAD').trim();
+  const name = 'src/context.js';
+  repo.write('.git/info/exclude', `/${name}\n`);
+  repo.git('rm', '-q', '--', name);
+  repo.git('commit', '-qm', 'Remove tracked file');
+  const options = { base, paths: [], context: [], intent: 'Review the change.' };
+  assert.match(collectPackage(repo.dir, options).patch, /deleted file mode/);
+  repo.write(name, 'SYNTHETIC_IGNORED_REPLACEMENT\n');
+  const { mock } = t.mock.method(fs, 'openSync');
+  for (const selection of [{}, { paths: [name] }, { paths: ['src/a.js'], context: [name] }]) {
+    assert.throws(() => collectPackage(repo.dir, { ...options, ...selection }), /deleted.*working-tree replacement/);
+  }
+  assert.ok(!mock.calls.some(({ arguments: [file] }) => file === path.join(repo.dir, name)), 'the replacement was opened');
 });
 
 test('changes left out by --paths are listed and make the review incomplete', async () => {

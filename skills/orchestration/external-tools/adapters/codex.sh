@@ -24,16 +24,25 @@ TOOL_NAME="codex"
 
 # Runs the bridge program below with a minimal environment. Arguments: <mode> <mode arguments...>
 run_bridge() {
-  local name keep=()
+  local name host="${TL_TELAR_HOST:-}" keep=()
+  if [[ -z "$host" ]]; then
+    host=$(CLAUDE_PROJECT_DIR="$2" bash "$TELAR_SCRIPTS/tl-telar-external-tools.sh" resolve-host) || return 1
+  fi
   for name in HOME PATH USER LOGNAME SHELL TMPDIR LANG LC_ALL LC_CTYPE TERM SSL_CERT_FILE SSL_CERT_DIR CODEX_HOME; do
     if [[ -n "${!name:-}" ]]; then keep+=("$name=${!name}"); fi
   done
-  env -i "${keep[@]}" node - "$TELAR_SCRIPTS" "$TOOL_NAME" "$@" <<'EOF'
+  env -i "${keep[@]}" node - "$TELAR_SCRIPTS" "$TOOL_NAME" "$host" "$@" <<'EOF'
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
 
-const [scripts, tool, mode, worktree, requestedModel, ...rest] = process.argv.slice(2);
+const [scripts, tool, host, mode, worktree, requestedModel, ...rest] = process.argv.slice(2);
+if (host === tool || host === 'pi') {
+  const error_type = host === 'pi' ? 'external_dispatch_disabled' : 'same_host';
+  const detail = 'Use the host-native model instead of launching an external CLI.';
+  console.log(JSON.stringify({ tool, host, error_type, detail, ...(mode === 'health' && { status: 'unavailable', auth_valid: false }) }));
+  process.exit(mode === 'health' ? 0 : 1);
+}
 const load = (name) => require(path.join(scripts, name));
 const { git, gitRoot, requireLocal, inputError } = load('tl-telar-review-package.js');
 const { loadModels, resolveRole, providerProblem } = load('tl-telar-models.js');
@@ -174,7 +183,8 @@ async function review() {
     const intent = path.join(temp, 'spec.md');
     fs.writeFileSync(intent, spec, { mode: 0o600 });
     result = await load('tl-telar-model-review.js').review({
-      cwd: root, base, intent: path.relative(root, intent), risk: RISKS[riskTier], family, effort: effort || undefined,
+      // The legacy dispatcher also knows a Gemini host, already guarded from starting its own tool above.
+      cwd: root, host: host === 'gemini' ? 'claude' : host, base, intent: path.relative(root, intent), risk: RISKS[riskTier], family, effort: effort || undefined,
       paths, rubrics, timeout: Math.min(Number(timeout), MAX_TIMEOUT_SEC),
     }, { command: installedProgram });
   } catch (error) { result = { status: 'error', ...asProblem(error), error: error.message }; }

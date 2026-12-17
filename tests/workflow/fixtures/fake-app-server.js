@@ -13,12 +13,13 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { scenario, serve, answer, persist, isPersisted } = require('./fake-rpc');
 
-/** One of { path, text | base64 | link | remove | mode }. */
-function applyEdit({ path: file, text, base64, link, remove, mode }) {
+/** One of { path, text | base64 | link | remove | mode | repeat }. */
+function applyEdit({ path: file, text, base64, link, remove, mode, repeat }) {
   if (remove) return fs.rmSync(file, { recursive: true });
   fs.mkdirSync(path.dirname(file), { recursive: true });
   if (link !== undefined) return fs.symlinkSync(link, file);
-  if (text !== undefined || base64 !== undefined) fs.writeFileSync(file, text ?? Buffer.from(base64, 'base64'));
+  if (repeat !== undefined) fs.writeFileSync(file, `// ${'x'.repeat(repeat)}\n`);
+  else if (text !== undefined || base64 !== undefined) fs.writeFileSync(file, text ?? Buffer.from(base64, 'base64'));
   return mode === undefined ? undefined : fs.chmodSync(file, mode);
 }
 

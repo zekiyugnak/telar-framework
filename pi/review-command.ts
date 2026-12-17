@@ -2,7 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { constants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
 import { extname, isAbsolute, relative, resolve, sep } from "node:path";
-import { approvePaid, createAsk, externalModels, piModels, tell, type AnyModel } from "./external-model.ts";
+import { createAsk, externalModels, piModels, requirePiRoutes, tell, type AnyModel } from "./external-model.ts";
 import { codeReviewer, modelFamily, modelLabel } from "./model-policy.ts";
 import { runPlanReview } from "./plan-review.ts";
 
@@ -63,6 +63,7 @@ export function registerPlanReview(pi: ExtensionAPI) {
       }
 
       const controller = new AbortController();
+      const signal = ctx.signal ? AbortSignal.any([ctx.signal, controller.signal]) : controller.signal;
       running = controller;
       try {
         const plan = await loadPlan(ctx.cwd, match[3].trim());
@@ -71,20 +72,22 @@ export function registerPlanReview(pi: ExtensionAPI) {
           ctx.ui.notify(`${reviewer} is not available as a reviewer of another family than ${family}. Plan review blocked; no fallback.`, "error");
           return;
         }
-        const approved = await approvePaid(ctx, [primary, counterpart]);
-        const brief = approved && await ctx.ui.input(`Original request (sent with ${plan.planPath} to ${modelLabel(primary)} and ${modelLabel(counterpart)})`);
+        requirePiRoutes(ctx, [primary, counterpart]);
+        const brief = await ctx.ui.input(`Original request (sent with ${plan.planPath} to ${modelLabel(primary)} and ${modelLabel(counterpart)})`);
         const userRequest = brief?.trim();
-        if (!approved || !userRequest) {
-          ctx.ui.notify(approved ? "Plan review cancelled: the original request is required." : "Plan review cancelled. Nothing was sent.", "info");
+        if (!userRequest) {
+          ctx.ui.notify("Plan review cancelled: the original request is required.", "info");
           return;
         }
         if (Buffer.byteLength(userRequest) > 16 * 1024) throw new Error("The original request exceeds 16 KiB.");
 
-        const ask = createAsk(pi, ctx, ctx.cwd, approved);
+        const ask = createAsk(pi, ctx, ctx.cwd);
         const unavailable = new Set<string>(); // the verdict itself only says that a reviewer did not complete
         const result = await runPlanReview({ ...plan, userRequest, iteration }, { primary, counterpart }, async (model, prompt) => {
-          try { return await ask(model, prompt.system, prompt.data, { signal: controller.signal, timeout: 90_000, maxTokens: 8192, sentFiles: [plan.planPath] }); }
-          catch (error) {
+          try {
+            signal.throwIfAborted();
+            return await ask(model, prompt.system, prompt.data, { signal, timeout: 90_000, maxTokens: 8192, sentFiles: [plan.planPath] });
+          } catch (error) {
             unavailable.add(error instanceof Error ? error.message : "unknown error");
             throw error;
           }

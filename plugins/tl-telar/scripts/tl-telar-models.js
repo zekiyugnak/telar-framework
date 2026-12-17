@@ -7,11 +7,16 @@
  * Claude is the fixed base and has no settings. Every other provider is off until the owner turns it
  * on, and a project's code goes nowhere until the owner allows it for that project:
  *
- *   resources/models/catalog.json   what Telar ships: adapters, families, free plan ids, role defaults
+ *   resources/models/catalog.json   what Telar ships: adapters, families, role defaults, and plan ids: freeTiers,
+ *                                   paidTiers (flat subscriptions), usageTiers (billed by use, always refused)
  *   ~/.telar/models.json            { "providers": { "codex": { "enabled": true, "reservePercent": 80 },
  *                                       "gemini": { "enabled": true, "paidTiers": ["<id>"], "program": "~/.local/bin/agy" } },
  *                                     "roles": { "planCritic": ["carbon:high", "astra:high"] } }
  *   <project>/.tl-telar/models.json { "allow": { "codex": ["read", "write"] }, "allowFreePlan": ["gemini"], "roles": { ... } }
+ *
+ * A tool that is paid by use, which only the external-tools layer of Orchestrate has, also needs "paidRouteOptIn":
+ * true in the user file, and one with its own endpoint "baseUrl" and "authEnvVar". Such a tool need not be in the
+ * catalog. The opt-in never makes a provider usable for a role.
  *
  * Preference (roles): call, then project, then user, then catalog. A role lists families from first to
  * last choice; a Claude family in the list ends it and replaces the role's Claude default.
@@ -27,6 +32,7 @@
  *                 a problem can still fail when it runs.
  *     claude:     { family, effort } that takes over, or null when the role is simply left out
  *   providerProblem(models, provider, access) the same check for one provider
+ *   models.paidTools                          opted-in tools outside the catalog: name -> settings as in models.providers
  */
 
 const fs = require('node:fs');
@@ -132,7 +138,15 @@ function readUserFile(root) {
 
 // --- Settings --------------------------------------------------------------------------------------
 
+// For a way that is paid by use. The key goes to baseUrl, so it must be https, except on this machine. A user name
+// or password before the host ("https://user:pw@host") is refused: it hides the host, and messages show the address.
+const PAID_FIELDS = {
+  paidRouteOptIn: (value) => typeof value === 'boolean',
+  baseUrl: (value) => typeof value === 'string' && /^(https:\/\/[^\s/?#@\\]+([/?#]\S*)?|http:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/\S*)?)$/.test(value),
+  authEnvVar: (value) => typeof value === 'string' && /^[A-Za-z_]\w*$/.test(value),
+};
 const FIELDS = {
+  ...PAID_FIELDS,
   enabled: (value) => typeof value === 'boolean',
   reservePercent: (value) => Number.isFinite(value) && value >= 0 && value <= 100,
   paidTiers: isTextList,
@@ -143,7 +157,7 @@ const FIELDS = {
 /** One provider's settings. A value that makes no sense turns the provider off instead of being guessed. */
 function readProvider(name, settings, warn) {
   const { reservePercent, declaredRoute } = catalog.providers[name];
-  const provider = { enabled: false, reservePercent, paidTiers: [], program: null, route: null, invalid: null };
+  const provider = { enabled: false, reservePercent, paidTiers: [], program: null, route: null, paidRouteOptIn: false, baseUrl: null, authEnvVar: null, invalid: null };
   if (settings === undefined) return provider;
   if (!isObject(settings)) return { ...provider, invalid: `providers.${name}` };
   for (const [field, value] of Object.entries(settings)) {
@@ -152,8 +166,20 @@ function readProvider(name, settings, warn) {
     else if (field === 'route' && !declaredRoute) warn(`providers.${name}.route has no effect: Telar checks this provider's sign-in itself`);
     else provider[field] = field === 'program' ? expandHome(value) : value;
   }
-  for (const tier of provider.paidTiers.filter((id) => isFreeTier(name, id))) warn(`providers.${name}.paidTiers lists "${tier}", which is a free plan`);
+  const WHY = { free: 'is a free plan', usage: 'is billed by use', none: 'says nothing about the plan' };
+  for (const tier of provider.paidTiers.filter((id) => fixedTier(name, id))) warn(`providers.${name}.paidTiers lists "${tier}", which has no effect, because it ${WHY[fixedTier(name, tier)]}`);
   return provider;
+}
+
+/** The settings of one opted-in tool that Telar's catalog does not know. */
+function readPaidTool(name, settings, warn) {
+  const tool = { enabled: false, paidRouteOptIn: false, baseUrl: null, authEnvVar: null, invalid: null };
+  for (const [field, value] of Object.entries(settings)) {
+    if (!Object.hasOwn(tool, field) || field === 'invalid') warn(`unknown setting providers.${name}.${field}`);
+    else if (!FIELDS[field](value)) tool.invalid ??= `providers.${name}.${field}`;
+    else tool[field] = value;
+  }
+  return tool;
 }
 
 function readRoles(settings, warn) {
@@ -171,8 +197,8 @@ function readRoles(settings, warn) {
   return roles;
 }
 
-function readAllow(settings, warn) {
-  const allow = Object.fromEntries(externalProviders().map((name) => [name, []]));
+function readAllow(settings, names, warn) {
+  const allow = Object.fromEntries(names.map((name) => [name, []]));
   if (settings === undefined) return allow;
   if (!isObject(settings)) { warn('"allow" must be an object such as {"codex":["read"]}'); return allow; }
   for (const [name, list] of Object.entries(settings)) {
@@ -204,14 +230,21 @@ function loadModels(root) {
   }
 
   const settings = user.value.providers ?? {};
+  const paidTools = {};
   if (!isObject(settings)) warnFor(user)('"providers" must be an object');
-  else for (const name of Object.keys(settings).filter((key) => !externalProviders().includes(key))) warnFor(user)(`providers: ${name === 'claude' ? 'Claude is always on and has no settings' : `unknown provider ${name}`}`);
+  else {
+    for (const name of Object.keys(settings).filter((key) => !externalProviders().includes(key))) {
+      if (name === 'claude') warnFor(user)('providers: Claude is always on and has no settings');
+      else if (isObject(settings[name]) && settings[name].paidRouteOptIn === true) paidTools[name] = readPaidTool(name, settings[name], warnFor(user));
+      else warnFor(user)(`providers: unknown provider ${name}`);
+    }
+  }
   const freePlan = project.value.allowFreePlan ?? [];
   if (!isTextList(freePlan)) warnFor(project)('"allowFreePlan" must be a list of providers, so it allows nothing');
   return {
-    files, warnings,
+    files, warnings, paidTools,
     providers: Object.fromEntries(externalProviders().map((name) => [name, readProvider(name, isObject(settings) ? own(settings, name) : undefined, warnFor(user))])),
-    allow: readAllow(project.value.allow, warnFor(project)),
+    allow: readAllow(project.value.allow, [...externalProviders(), ...Object.keys(paidTools)], warnFor(project)),
     allowFreePlan: isTextList(freePlan) ? freePlan : [],
     roles: {
       ...Object.fromEntries(Object.entries(catalog.roles).map(([role, { models }]) => [role, models.map(parseModel)])),
@@ -240,17 +273,34 @@ function providerProblem({ files: { user, project }, providers, allow }, name, a
   return undefined;
 }
 
-const isFreeTier = (name, tier) => (catalog.providers[name].freeTiers || []).some((id) => id.toLowerCase() === tier.trim().toLowerCase());
+const sameTier = (tier) => (id) => id.toLowerCase() === tier.trim().toLowerCase();
 
-/** Why content must not go out under the plan that the account reports. A plan that is not known to be paid counts as free. */
+/** A plan id that no setting can declare paid: "none" (says nothing), "usage" (billed by use) or "free"; undefined for others. */
+function fixedTier(name, tier) {
+  const { freeTiers = [], usageTiers = [] } = catalog.providers[name];
+  if (typeof tier !== 'string' || !tier.trim() || sameTier(tier)('unknown')) return 'none';
+  if (usageTiers.some(sameTier(tier))) return 'usage';
+  return freeTiers.some(sameTier(tier)) ? 'free' : undefined;
+}
+
+/**
+ * Why content must not go out under the plan that the account reports. Only a plan known to be a flat
+ * subscription passes: one that the catalog or the user file lists. "allowFreePlan" of the project
+ * accepts a free plan. It also accepts an unlisted one, which counts as free, but not where the catalog
+ * names the paid plans: there an unlisted plan could just as well be billed by use.
+ */
 function planProblem({ providers, allowFreePlan }, name, reported) {
-  const tier = typeof reported === 'string' && reported.trim() ? reported : null;
-  // Only an explicit entry in the catalog switches this check off.
-  if (catalog.providers[name].tiers === 'any' || allowFreePlan.includes(name)) return undefined;
-  if (tier && !isFreeTier(name, tier) && providers[name].paidTiers.includes(tier)) return undefined;
-  let message = `${name} reports no plan, which counts as free`;
-  if (tier) message = isFreeTier(name, tier) ? `the ${name} plan "${tier}" is free` : `the ${name} plan "${tier}" is not known to be paid; if it is, add it to ${USER_FILE}: {"providers":{"${name}":{"paidTiers":["${tier}"]}}}`;
-  return { errorClass: 'data_policy_blocked', message: `${message}. The provider may read conversations of a free plan; only "allowFreePlan":["${name}"] in ${PROJECT_FILE} accepts that` };
+  const { paidTiers: shipped = [] } = catalog.providers[name];
+  const kind = fixedTier(name, reported);
+  const blocked = (message) => ({ errorClass: 'data_policy_blocked', message });
+  if (kind === 'none') return blocked(`${name} does not say which plan the account has, so Telar cannot tell whether it is a subscription`);
+  if (kind === 'usage') return { errorClass: 'paid_route_blocked', message: `the ${name} plan "${reported}" is billed by use` };
+  if (!kind && (shipped.includes(reported) || providers[name].paidTiers.includes(reported))) return undefined;
+  const canAccept = kind === 'free' || !shipped.length;
+  if (canAccept && allowFreePlan.includes(name)) return undefined;
+  const message = kind === 'free' ? `the ${name} plan "${reported}" is free`
+    : `the ${name} plan "${reported}" is not known to be a flat subscription; if it is, add it to ${USER_FILE}: {"providers":{"${name}":{"paidTiers":["${reported}"]}}}`;
+  return blocked(canAccept ? `${message}. The provider may read conversations of a free plan; only "allowFreePlan":["${name}"] in ${PROJECT_FILE} accepts that` : message);
 }
 
 /** `choice` is the caller's { family, effort }; `exclude` is the provider whose model wrote the work. */
@@ -305,5 +355,5 @@ async function main() {
   process.stdout.write(`${JSON.stringify(await check(process.cwd(), { command: installedProgram }), null, 2)}\n`);
 }
 
-module.exports = { loadModels, resolveRole, providerProblem, planProblem, providerOf, externalFamilies, parseModel, check };
+module.exports = { loadModels, resolveRole, providerProblem, planProblem, providerOf, isBase, externalFamilies, parseModel, check };
 if (require.main === module) main();

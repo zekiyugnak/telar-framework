@@ -3,35 +3,35 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { test } from 'node:test';
-import { advance, parsePlan, parseState, renderPlan, unitReviewers, type RunState } from '../../pi/orchestration.ts';
+import { after, test } from 'node:test';
+import { advance, parsePlan, parseState, renderPlan, resolveWorkflow, unitReviewers, type RunState } from '../../pi/orchestration.ts';
 import { registerOrchestration } from '../../pi/orchestrate-command.ts';
-import { ExternalModel, resolveRoles } from '../../pi/model-policy.ts';
+import { ExternalModel, modelLabel, resolveRoles } from '../../pi/model-policy.ts';
+import type { Checkpoint } from '../../pi/project-state.ts';
 
-const unit = (id: string, file: string, deps: string[] = []) => ({ id, title: id, spec: 'Change this project file', file_scope: [file], deps, data_contracts: ['Text file'], edge_cases: ['Empty input'], test_plan: ['Run test'], risk_tier: 'standard' });
+const unit = (id: string, file: string, deps: string[] = []) => ({ id, title: id, spec: 'Change this project file', file_scope: [file], deps, data_contracts: ['Text file'], edge_cases: ['Empty input'], test_plan: ['Run test'], risk_tier: 'standard' as const });
 const plan = parsePlan({ design: 'A testable change', units: [unit('WU-002', 'b.txt', ['WU-001']), unit('WU-001', 'a.txt')] });
 
-test('Opus reviews by default, every role can be named, and nothing else is picked', () => {
-  const codex = { provider: 'openai-codex', id: 'a' };
-  const gemini = { provider: 'google', id: 'gemini-b' };
-  const opus = new ExternalModel('claude', 'opus'), fable = new ExternalModel('claude', 'fable');
-  const allowed = [opus, fable, codex, gemini];
-  assert.deepEqual(resolveRoles(codex, allowed), { architect: codex, developer: codex, reviewer: opus, verifier: opus });
-  assert.deepEqual(resolveRoles(codex, allowed, { architect: 'claude/fable', reviewer: 'claude/opus', verifier: 'google/gemini-b' }),
-    { architect: fable, developer: codex, reviewer: opus, verifier: gemini });
-  for (const [reviewer, model] of [['google/gemini-b', gemini], ['claude/fable', fable]] as const) {
-    assert.deepEqual(resolveRoles(codex, allowed, { reviewer }), { architect: codex, developer: codex, reviewer: model, verifier: model });
+const codex = { provider: 'openai-codex', id: 'gpt-5.6-sol', api: 'openai-codex-responses', baseUrl: 'https://chatgpt.com/backend-api' };
+const gemini = { provider: 'google', id: 'gemini-2.5-flash' };
+const carbon = new ExternalModel('gemini', 'carbon'), neon = new ExternalModel('gemini', 'neon');
+const codexLabel = modelLabel(codex), agyLabel = modelLabel(carbon);
+
+test('Pi roles default to authorized agy for review and allow exact same-policy alternatives', () => {
+  const allowed = [codex, carbon, neon];
+  assert.deepEqual(resolveRoles(codex, allowed), { architect: codex, developer: codex, reviewer: carbon, verifier: carbon });
+  assert.deepEqual(resolveRoles(codex, allowed, { architect: 'gemini/neon', reviewer: 'gemini/carbon', verifier: 'gemini/neon' }),
+    { architect: neon, developer: codex, reviewer: carbon, verifier: neon });
+  assert.deepEqual(resolveRoles(codex, [codex, neon], { reviewer: 'gemini/neon' }),
+    { architect: codex, developer: codex, reviewer: neon, verifier: neon });
+  assert.throws(() => resolveRoles(codex, allowed, { reviewer: codexLabel }), /same family as the developer.*gemini\/carbon/);
+  for (const overrides of [{ developer: 'claude/opus' }, { reviewer: 'google/gemini-2.5-flash' }, { reviewer: 'gemini/hydrogen' }]) {
+    assert.throws(() => resolveRoles(codex, allowed, overrides), /not available; no fallback/);
   }
-  assert.deepEqual(resolveRoles(codex, [codex, gemini], { reviewer: 'google/gemini-b' }).reviewer, gemini, 'a named reviewer does not need Opus');
-  for (const overrides of [{ reviewer: 'openai-codex/a' }, { developer: 'google/gemini-b', reviewer: 'google/gemini-b' }]) {
-    assert.throws(() => resolveRoles(codex, allowed, overrides), /same family as the developer.*claude\/opus/);
-  }
-  assert.throws(() => resolveRoles(codex, allowed, { reviewer: 'gemini/carbon' }), /not available; no fallback/);
-  for (const overrides of [{ developer: 'anthropic/claude' }, { developer: 'claude/opus' }, { verifier: 'openai-codex/a' }, { manager: 'openai-codex/a' }]) {
+  for (const overrides of [{ developer: 'gemini/neon' }, { verifier: codexLabel }, { manager: codexLabel }]) {
     assert.throws(() => resolveRoles(codex, allowed, overrides));
   }
-  // A Pi provider that calls itself "claude" is not the reviewer.
-  assert.throws(() => resolveRoles(codex, [codex, { provider: 'claude', id: 'opus' }]), /no independent review/);
+  assert.throws(() => resolveRoles(codex, [codex, { provider: 'gemini', id: 'carbon' }]), /no independent review/);
 });
 
 test('rejects cycles and unsafe paths before execution', () => {
@@ -49,7 +49,7 @@ test('sensitive paths are raised to critical (visibly), never lowered, and never
     assert.equal(raised.length, 1);
     assert.match(raised[0], /WU-001.*critical/);
     // the raised unit really gets the Security reviewer and the critical roster
-    assert.ok(unitReviewers(planned.units[0], 'opus').some(r => r.role === 'Security'));
+    assert.ok(unitReviewers(planned.units[0], agyLabel).some(r => r.role === 'Security'));
   }
   // already critical: unchanged, nothing reported
   const quiet: string[] = [];
@@ -68,7 +68,7 @@ test('sensitive paths are raised to critical (visibly), never lowered, and never
 
 test('a saved plan with a sensitive standard unit is raised when the checkpoint is loaded', () => {
   const base = { request: 'Change auth', plan: { design: 'Change auth', units: [unit('WU-001', 'src/AuthProvider.ts')] },
-    phase: 'implement', completed: [], testArgv: ['test'], primary: 'openai-codex/a', counterpart: 'google/gemini-b' };
+    phase: 'implement', completed: [], testArgv: ['test'], primary: codexLabel, counterpart: agyLabel };
   const state = parseState(JSON.parse(JSON.stringify(base)));
   assert.equal(state.plan.units[0].risk_tier, 'critical');
   assert.equal(state.riskRaised?.length, 1);
@@ -82,7 +82,7 @@ test('a saved plan with a sensitive standard unit is raised when the checkpoint 
 });
 
 test('validation failure stops dependencies and resume validates before reviewing', async () => {
-  const state: RunState = { request: 'Update A then B', plan, phase: 'design', completed: [], testArgv: ['test'], primary: 'openai-codex/a', counterpart: 'google/gemini-b' };
+  const state: RunState = { request: 'Update A then B', plan, phase: 'design', completed: [], testArgv: ['test'], primary: codexLabel, counterpart: agyLabel };
   const events: string[] = [];
   let attempts = 0;
   const io = {
@@ -102,32 +102,38 @@ test('validation failure stops dependencies and resume validates before reviewin
 });
 
 // ---------------------------------------------------------------------------
-// /telar-resume against a real Git checkout and a checkpoint on disk. Only the Pi host is
-// fake: models are local functions (no provider is contacted), the child process that would ask
-// Claude is answered here, and the shared lock is granted. Google has no sign-in, only an API key.
-// ---------------------------------------------------------------------------
+// /telar-resume against Git and the on-disk checkpoint. The Pi host injects the result of an
+// approved agy subprocess; real adapter denial for unproven routes is tested in light-flow.test.ts.
+const home = mkdtempSync(join(tmpdir(), 'telar-pi-orchestration-home-'));
+after(() => rmSync(home, { recursive: true, force: true }));
+process.env.HOME = home;
+mkdirSync(join(home, '.telar'));
+writeFileSync(join(home, '.telar/models.json'), JSON.stringify({ providers: { gemini: { enabled: true } } }));
+const checkpointPath = '.tl-telar/context/pi-orchestration.json';
+const projectModels = '.tl-telar/models.json';
+const roleFile = '.tl-telar/pi-roles.json';
 type Call = { model: string; stage: string; lens: string; unit?: string; changes?: { path: string; before: string | null; after: string | null; reviewed?: string | null }[] };
 // newSessionAt: the user starts another session (/new) during this call. Pi then refuses everything from the old one.
-type Options = { fail?: (call: Call) => boolean; decline?: RegExp; refusal?: unknown; units?: object[]; active?: number; newSessionAt?: (call: Call) => boolean };
+type Options = { fail?: (call: Call) => boolean; decline?: RegExp; refusal?: unknown; units?: object[]; active?: object; oauth?: boolean; repairWriter?: string; newSessionAt?: (call: Call) => boolean };
 type Project = {
-  write(files: Record<string, string>): void; read(path: string): string | null; checkpoint(): any;
+  write(files: Record<string, string>): void; read(path: string): string | null; checkpoint(): Checkpoint;
   remove(path: string): void; git(...argv: string[]): void;
   resume(options?: Options): Promise<{ calls: Call[]; confirms: string[]; notices: string[]; last: string }>;
   start(options: Options): Promise<{ calls: Call[]; confirms: string[]; notices: string[]; last: string }>;
 };
 
-async function resumable(saved: { run: object; baseline: object; accepted: object; pending?: object } | null, fn: (project: Project) => Promise<void>) {
+async function resumable(saved: Checkpoint | null, fn: (project: Project) => Promise<void>) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'telar-pi-resume-')));
-  const stateFile = join(root, '.tl-telar/context/pi-orchestration.json');
-  const models = [{ provider: 'openai-codex', id: 'a' }, { provider: 'google', id: 'gemini-b' }];
+  const stateFile = join(root, checkpointPath);
+  const models = [codex, gemini];
   const write = (files: Record<string, string>) => {
     for (const [path, text] of Object.entries(files)) { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), text); }
   };
   try {
     execFileSync('git', ['init', '-q', root]);
-    write({ '.gitignore': '.tl-telar/\n' });
-    if (saved) write({ '.tl-telar/context/pi-orchestration.json': JSON.stringify({ version: 1, ...saved }) });
-    const command = (name: string, args: string) => async ({ fail = () => false, decline = /^$/, refusal = false, units = [], active = 0, newSessionAt }: Options = {}) => {
+    write({ '.gitignore': '.tl-telar/\n', [projectModels]: '{"allow":{"gemini":["read"]}}' });
+    if (saved) write({ [checkpointPath]: JSON.stringify(saved) });
+    const command = (name: string, args: string) => async ({ fail = () => false, decline = /^$/, refusal = false, units = [], active = codex, oauth = true, repairWriter = 'human/manual', newSessionAt }: Options = {}) => {
         const calls: Call[] = [], confirms: string[] = [], notices: string[] = [];
         let shutdown = () => {}, stale = false;
         const assertActive = () => { if (stale) throw new Error('This extension instance is stale.'); };
@@ -144,10 +150,10 @@ async function resumable(saved: { run: object; baseline: object; accepted: objec
             : fail(call) ? { verdict: 'FAIL', blockers: ['defect'], candidate: input.candidate }
             : { verdict: 'PASS', blockers: [], candidate: input.candidate };
         };
-        const askClaude = (file: string) => {
+        const askAgy = (file: string) => {
           const { family, prompt } = JSON.parse(readFileSync(file, 'utf8'));
           const [system, data] = prompt.split('\n\n## Input (JSON)\n\n');
-          try { return { status: 'ok', answer: answer(`claude/${family}`, system, data) }; }
+          try { return { status: 'ok', answer: answer(`gemini/${family}`, system, data) }; }
           catch (error) { return { status: 'error', errorClass: 'unavailable', error: (error as Error).message }; }
         };
         const commands = new Map<string, (args: string, ctx: unknown) => Promise<void>>();
@@ -159,27 +165,31 @@ async function resumable(saved: { run: object; baseline: object; accepted: objec
         const exec = async (command: string, argv: string[]) => {
             if (command === 'env' && !newSessionAt) return { code: 0, stdout: '{"ok":true,"acquired":true}', stderr: '' };
             if (command === 'jq') return { code: 0, stdout: 'jq-1.7', stderr: '' };
+            if (command === 'node' && argv[0] === '-e' && argv[1] === "require('node:fs').accessSync('src/page.ts')") {
+              const running = spawnSync(command, argv, { cwd: root, encoding: 'utf8' });
+              return { code: running.status, stdout: running.stdout, stderr: running.stderr };
+            }
             if (command === 'node') {
               assert.match(argv[0], /pi\/external-runner\.js$/);
-              return { code: 0, stdout: JSON.stringify(askClaude(argv[1])), stderr: '' };
+              return { code: 0, stdout: JSON.stringify(askAgy(argv[1])), stderr: '' };
             }
             assert.ok(command === 'git' || command === 'env', 'a test must not start anything else'); // env: the real lock script
             const result = spawnSync(command, argv, { cwd: root, encoding: 'utf8' });
             return { code: result.status, stdout: result.stdout, stderr: result.stderr };
         };
         await commands.get(name)!(args, {
-          cwd: root, hasUI: true, isIdle: () => true, model: models[active], scopedModels: [],
+          cwd: root, hasUI: true, isIdle: () => true, model: active, scopedModels: [],
           modelRegistry: {
             getAvailable: () => models,
-            isUsingOAuth: (model: { provider: string }) => model.provider === 'openai-codex',
-            getProviderAuthStatus: () => ({ configured: true, source: 'environment', label: 'GEMINI_API_KEY' }),
+            isUsingOAuth: (model: { provider: string }) => oauth && model.provider === 'openai-codex',
+            getProviderAuthStatus: (provider: string) => provider === 'openai-codex' && oauth ? { configured: true, source: 'stored' } : { configured: true, source: 'environment', label: 'GEMINI_API_KEY' },
             complete: async (model: { provider: string; id: string }, context: { systemPrompt: string; messages: { content: string }[] }) =>
               ({ stopReason: 'stop', content: [{ type: 'text', text: JSON.stringify(answer(`${model.provider}/${model.id}`, context.systemPrompt, context.messages[0].content)) }] }),
           },
           ui: {
             notify: (message: string) => { assertActive(); notices.push(message); },
             confirm: async (title: string, detail: string) => { confirms.push(`${title}\n${detail}`); return decline.test(title) ? refusal : true; },
-            select: async (title: string, options: string[]) => { confirms.push(title); return decline.test(title) ? options[0] : 'Yes'; }, // Enter takes the first one
+            select: async (title: string, options: string[]) => { confirms.push(title); return decline.test(title) ? options[0] : title.startsWith('Record repair authorship') ? repairWriter : 'Yes'; },
             input: async () => '["git","--version"]',
           },
         }).catch(error => { if (!stale) throw error; });
@@ -198,11 +208,20 @@ async function resumable(saved: { run: object; baseline: object; accepted: objec
 }
 
 const auth = 'src/auth.ts', page = 'src/page.ts';
-const runState = (units: object[], extra: object) => ({ request: 'Change the sign-in page', plan: { design: 'A change', units },
-  completed: [], testArgv: ['git', '--version'], primary: 'openai-codex/a', counterpart: 'claude/opus', ...extra });
-const critical = (id: string, file: string, deps: string[] = []) => ({ ...unit(id, file, deps), risk_tier: 'critical' });
+const runState = (units: RunState['plan']['units'], extra: Partial<RunState>): RunState => ({ request: 'Change the sign-in page', plan: { design: 'A change', units },
+  phase: 'implement', completed: [], testArgv: ['git', '--version'], primary: codexLabel, counterpart: agyLabel, ...extra });
+const critical = (id: string, file: string, deps: string[] = []) => ({ ...unit(id, file, deps), risk_tier: 'critical' as const });
+
+function withProvenance(saved: Omit<Checkpoint, 'version'>): Checkpoint {
+  const { run, pending } = saved;
+  const roles = { supervisor: codexLabel, architect: codexLabel, developer: codexLabel, reviewer: agyLabel, verifier: agyLabel, planCritic: agyLabel };
+  const policy = resolveWorkflow(parsePlan(run.plan), {}, roles, run.testArgv, run.verification?.contractId);
+  const writers = Object.fromEntries([...run.completed, ...(pending ? [pending.unit] : [])].map(id => [id, [codexLabel]]));
+  return { ...saved, version: 2, run: { ...run, policy, writers }, ...(pending && { pending: { ...pending, writer: codexLabel } }) };
+}
+
 // Both units are reviewed and the run stands at the final gate.
-const finalCheckpoint = (extra: object = { repaired: [] }) => ({
+const finalCheckpoint = (extra: Partial<RunState> = { repaired: [] }) => withProvenance({
   run: runState([critical('WU-001', auth), unit('WU-002', page, ['WU-001'])], { phase: 'final', completed: ['WU-001', 'WU-002'], ...extra }),
   baseline: { [auth]: 'old auth\n', [page]: null }, accepted: { [auth]: 'reviewed auth\n', [page]: 'reviewed page\n' },
 });
@@ -240,7 +259,7 @@ test('a rejected or interrupted repair review cannot be skipped by resuming agai
 
 test('a repaired file shared by two units is reviewed for both, and the unit that passed is not reviewed again', () => {
   const checkpoint = finalCheckpoint();
-  (checkpoint.run as any).plan.units[1].file_scope = [auth, page];
+  checkpoint.run.plan.units[1].file_scope = [auth, page];
   return resumable(checkpoint, async project => {
     project.write({ [auth]: 'repaired auth\n', [page]: 'reviewed page\n' });
     const first = await project.resume({ fail: call => call.unit === 'WU-002' && call.lens === 'Security' });
@@ -253,13 +272,41 @@ test('a repaired file shared by two units is reviewed for both, and the unit tha
   });
 });
 
-test('an old checkpoint paused in the final stage is reviewed again, because it may hold an unreviewed repair', () =>
+test('a checkpoint with known writers but no repair record reruns unit reviews', () =>
   resumable(finalCheckpoint({}), async project => {
     project.write({ [auth]: 'reviewed auth\n', [page]: 'reviewed page\n' });
     const { calls, last } = await project.resume();
     assert.deepEqual([...new Set(reviews(calls).map(entry => entry.split(' ')[0]))], ['WU-001', 'WU-002']);
     assert.ok(reviews(calls).includes('WU-001 Security'));
     assert.match(last, /COMMIT-READY/);
+  }));
+
+test('a final repair by the reviewer or with unknown authorship cannot pass independent review', () =>
+  resumable(finalCheckpoint(), async project => {
+    project.write({ [auth]: 'auth from reviewer\n', [page]: 'reviewed page\n' });
+    for (const repairWriter of [agyLabel, 'Stop']) {
+      const result = await project.resume({ repairWriter });
+      assert.match(result.last, /authorship|independent/);
+      assert.deepEqual(result.calls, []);
+      assert.equal(project.checkpoint().accepted[auth], 'reviewed auth\n');
+    }
+  }));
+
+test('resume proves the current proposal content still belongs to its recorded writer', () =>
+  resumable(null, async project => {
+    const started = await project.start({ units: [unit('WU-001', page)], fail: call => call.stage === 'review' });
+    assert.match(started.last, /^Paused.*review/);
+    assert.equal(project.checkpoint().run.phase, 'review');
+    assert.equal(project.read(page), 'WU-001\n');
+    project.write({ [page]: 'reviewer wrote this edit\n' });
+    const denied = await project.resume({ repairWriter: agyLabel });
+    assert.match(denied.last, /independent/);
+    assert.deepEqual(denied.calls, []);
+    assert.equal(project.read(page), 'reviewer wrote this edit\n');
+    project.write({ [page]: 'human rewrote it\n' });
+    const resumed = await project.resume();
+    assert.match(resumed.last, /COMMIT-READY/);
+    assert.deepEqual(project.checkpoint().run.writers?.['WU-001'], [codexLabel, 'human/manual']);
   }));
 
 test('a final stage without repairs starts no extra review', () =>
@@ -282,18 +329,20 @@ test('a repair mark must name finished units of an unfinished run', () => {
 
 // v0.19 did not know src/sessions.ts as sensitive: WU-001 passed Code + Maintainability only.
 const sessions = 'src/sessions.ts';
-const v019 = (extra: object) => ({
+const priorSensitiveTier = (extra: Partial<RunState>) => withProvenance({
   run: runState([unit('WU-001', sessions), unit('WU-002', page, ['WU-001'])], { phase: 'implement', completed: ['WU-001'], ...extra }),
   baseline: { [sessions]: null, [page]: null }, accepted: { [sessions]: 'reviewed sessions\n', [page]: null },
 });
 
 test('a finished unit that became critical after an upgrade passes its reviewers again, also when the run pauses in between', () =>
-  resumable(v019({}), async project => {
+  resumable(priorSensitiveTier({}), async project => {
     project.write({ [sessions]: 'reviewed sessions\n' });
     // The raised tier is saved with the plan, so only the mark can tell the next resume.
-    const paused = await project.resume({ fail: call => call.unit === 'WU-002' });
+    const paused = await project.resume({ fail: call => call.unit === 'WU-001' && call.lens === 'Security' });
     assert.match(paused.last, /^Paused/);
     assert.equal(project.checkpoint().run.plan.units[0].risk_tier, 'critical');
+    assert.deepEqual(project.checkpoint().run.repaired, ['WU-001']);
+    assert.ok(!paused.calls.some(call => call.unit === 'WU-002'), 'the dependent unit waits for the raised gate');
     const { calls, last } = await project.resume();
     assert.deepEqual(reviews(calls).filter(entry => entry.startsWith('WU-001')).sort(), ['WU-001 Code', 'WU-001 Maintainability', 'WU-001 Security']);
     assert.ok(calls.findLastIndex(call => call.unit === 'WU-001') < calls.findIndex(call => call.stage === 'final'));
@@ -301,11 +350,11 @@ test('a finished unit that became critical after an upgrade passes its reviewers
   }));
 
 test('only finished units with a raised tier are marked for another review, and never in a finished run', () => {
-  assert.deepEqual(parseState(v019({}).run).repaired, ['WU-001']);
-  assert.deepEqual(parseState(v019({ phase: 'review', current: 'WU-002' }).run).repaired, ['WU-001']);
-  assert.equal(parseState(v019({ completed: [] }).run).repaired, undefined, 'the unit still gets its full review');
-  assert.deepEqual(parseState(v019({ phase: 'final', completed: ['WU-001', 'WU-002'], repaired: ['WU-002'] }).run).repaired, ['WU-002', 'WU-001']);
-  const done = parseState(v019({ phase: 'complete', completed: ['WU-001', 'WU-002'] }).run);
+  assert.deepEqual(parseState(priorSensitiveTier({}).run).repaired, ['WU-001']);
+  assert.deepEqual(parseState(priorSensitiveTier({ phase: 'review', current: 'WU-002' }).run).repaired, ['WU-001']);
+  assert.equal(parseState(priorSensitiveTier({ completed: [] }).run).repaired, undefined, 'the unit still gets its full review');
+  assert.deepEqual(parseState(priorSensitiveTier({ phase: 'final', completed: ['WU-001', 'WU-002'], repaired: ['WU-002'] }).run).repaired, ['WU-002', 'WU-001']);
+  const done = parseState(priorSensitiveTier({ phase: 'complete', completed: ['WU-001', 'WU-002'] }).run);
   assert.equal(done.repaired, undefined);
   assert.equal(done.phase, 'complete');
 });
@@ -418,7 +467,7 @@ test('a sensitive file committed while the run was paused gets a real Security r
     assert.deepEqual(outsideReviews(calls).find(call => call.lens === 'Security')!.changes, [
       { path: 'src/login.ts', before: 'committed\n', after: null }, { path: outsider, before: 'committed\n', after: 'pulled\n' },
       { path: 'src/token.ts', before: null, after: 'pulled\n' }]);
-    assert.ok(confirms.some(text => /^Review/.test(text) && text.includes(outsider) && text.includes('claude/opus')), 'the files were not part of the approved plan');
+    assert.ok(confirms.some(text => /^Review/.test(text) && text.includes(outsider) && text.includes(agyLabel)), 'the files were not part of the approved plan');
     assert.match(last, /COMMIT-READY/);
     assert.doesNotMatch(last, /without a Security review/);
   }));
@@ -568,14 +617,41 @@ test('a start record with unsafe values is rejected', () => {
 });
 
 // The write journal of one unit with two files; the process died after the first one.
-const pendingCheckpoint = (tier: string, files: string[]) => {
+const pendingCheckpoint = (files: string[]) => {
   const none = Object.fromEntries(files.map(path => [path, null]));
-  return { run: runState([{ ...unit('WU-001', files[0]), file_scope: files, risk_tier: tier }], { phase: 'implement', current: 'WU-001' }),
-    baseline: none, accepted: none, pending: { unit: 'WU-001', before: none, after: Object.fromEntries(files.map(path => [path, 'new\n'])) } };
+  return withProvenance({ run: runState([{ ...unit('WU-001', files[0]), file_scope: files }], { phase: 'implement', current: 'WU-001' }),
+    baseline: none, accepted: none, pending: { unit: 'WU-001', before: none, after: Object.fromEntries(files.map(path => [path, 'new\n'])) } });
 };
 
+function legacyCheckpoint({ run, baseline, accepted, pending }: Checkpoint): Checkpoint {
+  const { policy: _policy, writers: _writers, ...legacyRun } = run;
+  const legacy = { version: 1 as const, run: legacyRun, baseline, accepted };
+  return pending ? { ...legacy, pending: { unit: pending.unit, before: pending.before, after: pending.after } } : legacy;
+}
+
+test('a legacy final checkpoint with unknown authorship pauses without touching files, journal or verification history', () => {
+  const candidate = `sha256:${'a'.repeat(64)}`;
+  return resumable(legacyCheckpoint(finalCheckpoint({ counterpart: 'claude/opus', verification: { contractId: candidate, attempts: [{ candidate, status: 'PASS' }] } })), async project => {
+    project.write({ [auth]: 'local repair\n', [page]: 'reviewed page\n' });
+    const before = project.read(checkpointPath);
+    const { calls, last } = await project.resume();
+    assert.match(last, /^Paused.*Legacy checkpoint.*writer provenance/i);
+    assert.doesNotMatch(last, /COMMIT-READY/);
+    assert.deepEqual([calls, project.read(checkpointPath), project.read(auth), project.read(page)], [[], before, 'local repair\n', 'reviewed page\n']);
+  });
+});
+
+test('a legacy interrupted write with unknown authorship stays journaled and is never replayed', () =>
+  resumable(legacyCheckpoint(pendingCheckpoint([auth, page])), async project => {
+    project.write({ [auth]: 'new\n' });
+    const before = project.read(checkpointPath);
+    const { calls, last } = await project.resume();
+    assert.match(last, /^Paused.*Legacy checkpoint.*writer provenance/i);
+    assert.deepEqual([calls, project.read(checkpointPath), project.read(auth), project.read(page)], [[], before, 'new\n', null]);
+  }));
+
 test('a half-written unit that became critical after an upgrade asks before it continues', () =>
-  resumable(pendingCheckpoint('standard', [auth, page]), async project => {
+  resumable(pendingCheckpoint([auth, page]), async project => {
     project.write({ [auth]: 'new\n' });
     const declined = await project.resume({ decline: /critical WU-001/ });
     assert.equal(project.read(page), null, 'nothing is written without approval');
@@ -591,69 +667,92 @@ test('a half-written unit that became critical after an upgrade asks before it c
   }));
 
 test('a half-written unit that is not critical continues without another question', () =>
-  resumable(pendingCheckpoint('standard', ['src/a.ts', page]), async project => {
+  resumable(pendingCheckpoint(['src/a.ts', page]), async project => {
     const { confirms, last } = await project.resume();
     assert.deepEqual(confirms.map(text => text.split('\n')[0]), ['Resume Pi orchestration?']);
     assert.match(last, /COMMIT-READY/);
   }));
 
-const replace = /^Replace models/, useKey = /billed by use/;
+test('resume replays an approved interrupted write before validation of a changed workflow', () => {
+  const run = runState([unit('WU-001', 'src/first.ts'), unit('WU-002', page, ['WU-001'])], { phase: 'implement', current: 'WU-002', completed: ['WU-001'],
+    testArgv: ['node', '-e', "require('node:fs').accessSync('src/page.ts')"] });
+  return resumable(withProvenance({ run, baseline: { 'src/first.ts': null, [page]: null }, accepted: { 'src/first.ts': 'prior\n', [page]: null },
+    pending: { unit: 'WU-002', before: { [page]: null }, after: { [page]: 'replayed\n' } } }), async project => {
+    project.write({ 'src/first.ts': 'prior\n' });
+    const resumed = await project.resume({ active: { ...codex, id: 'gpt-6.3-astra' } });
+    assert.match(resumed.last, /COMMIT-READY/);
+    assert.equal(project.read(page), 'replayed\n');
+    assert.ok(reviews(resumed.calls).includes('WU-001 Code'));
+  });
+});
 
-test('a fresh run uses the Pi model and Claude; a key-based Gemini model gets no request and no question', () =>
+test('a replacement validation contract has a separate approval showing the file and new ID', () =>
+  resumable(finalCheckpoint({ verification: { contractId: `sha256:${'a'.repeat(64)}`, attempts: [] } }), async project => {
+    project.write({ [auth]: 'reviewed auth\n', [page]: 'reviewed page\n', '.tl-telar/verification.json': JSON.stringify({ criteria: [
+      { id: 'changed', requirementId: 'a', method: 'command', environment: 'fixture', runnerId: 'node-test', expected: 'test', files: ['test/example.test.js'] },
+    ] }) });
+    const { calls, confirms } = await project.resume({ decline: /^Approve changed verification contract/ });
+    assert.match(confirms.find(text => text.startsWith('Approve changed verification contract')) ?? '', /\.tl-telar\/verification\.json[^]*sha256:[a-f0-9]{64}/);
+    assert.deepEqual(calls, []);
+    assert.equal(project.checkpoint().run.verification?.contractId, `sha256:${'a'.repeat(64)}`);
+  }));
+
+test('a fresh run uses OAuth Codex and authorized agy, never native Gemini or Claude', () =>
   resumable(null, async project => {
     const { calls, confirms, last } = await project.start({ units });
     assert.match(last, /COMMIT-READY/);
-    assert.deepEqual([...new Set(calls.map(call => call.model))].sort(), ['claude/opus', 'openai-codex/a']);
-    assert.ok(calls.filter(call => call.stage === 'review').every(call => call.model === 'claude/opus'));
-    assert.ok(!confirms.some(text => useKey.test(text)));
+    assert.deepEqual([...new Set(calls.map(call => call.model))].sort(), [agyLabel, codexLabel]);
+    assert.ok(calls.filter(call => call.stage === 'review').every(call => call.model === agyLabel));
+    assert.ok(!confirms.some(text => /billed by use/.test(text)));
+    const { version, run } = project.checkpoint();
+    assert.equal(version, 2);
+    assert.deepEqual(run.writers, { 'WU-001': [codexLabel], 'WU-002': [codexLabel] });
+    assert.equal(run.policy?.roles.supervisor, codexLabel);
   }));
 
-test('a key-based model works only after a yes in the same command, also when the role profile names it', () =>
+test('Orchestrate refuses ineligible active models and explicit role overrides before evidence is sent', () =>
   resumable(null, async project => {
-    for (const setup of [{ active: 1 }, { active: 0 }]) {
-      project.write({ '.tl-telar/pi-roles.json': JSON.stringify(setup.active ? {} : { architect: 'google/gemini-b' }) });
-      const declined = await project.start({ ...setup, units, decline: useKey });
-      assert.deepEqual(declined.calls, []);
-      assert.ok(declined.confirms.some(text => useKey.test(text) && text.includes('GEMINI_API_KEY')));
-      assert.match(declined.last, /nothing was sent/);
+    for (const opts of [{ active: gemini }, { active: { provider: 'anthropic', id: 'claude-opus' } }, { active: { ...codex, baseUrl: 'https://litellm.invalid' } }, { oauth: false }]) {
+      const { calls, confirms, last } = await project.start({ ...opts, units });
+      assert.deepEqual([calls, confirms], [[], []]);
+      assert.match(last, /native ChatGPT Codex endpoint|requires ChatGPT OAuth/);
     }
-    const { calls, last } = await project.start({ units });
-    assert.deepEqual(calls.filter(call => call.model === 'google/gemini-b').map(call => call.stage), ['draft']);
-    assert.match(last, /COMMIT-READY/);
+    for (const roles of [{ architect: modelLabel(gemini) }, { reviewer: 'claude/opus' }, { developer: 'litellm/gpt-5.6-sol' }]) {
+      project.write({ [roleFile]: JSON.stringify(roles) });
+      const { calls, confirms, last } = await project.start({ units });
+      assert.deepEqual([calls, confirms], [[], []]);
+      assert.match(last, /not available; no fallback/);
+    }
+    project.remove(roleFile);
+    project.write({ [projectModels]: '{"allow":{"gemini":["write"]}}' });
+    const { calls, confirms, last } = await project.start({ units });
+    assert.deepEqual([calls, confirms], [[], []]);
+    assert.match(last, /no independent review is possible/);
+    assert.equal(project.read(checkpointPath), null);
   }));
 
-const otherReviewer = /as the reviewer instead of claude\/opus/;
+const otherReviewer = /as the reviewer instead of gemini\/carbon/;
 
-test('a profile that names another reviewer than Opus stops with the correction, unless the user confirms it', () =>
+test('an authorized non-default agy reviewer needs explicit consent and is preserved on unchanged resume', () =>
   resumable(null, async project => {
-    project.write({ '.tl-telar/pi-roles.json': JSON.stringify({ reviewer: 'openai-codex/a' }) });
+    project.write({ [roleFile]: JSON.stringify({ reviewer: codexLabel }) });
     const own = await project.start({ units });
-    assert.deepEqual([own.calls, own.confirms], [[], []], 'the writer\'s own family is refused without a question');
-    assert.match(own.last, /same family as the developer.*claude\/opus.*pi-roles\.json/);
-    project.write({ '.tl-telar/pi-roles.json': JSON.stringify({ reviewer: 'google/gemini-b' }) });
+    assert.deepEqual([own.calls, own.confirms], [[], []]);
+    assert.match(own.last, /same family as the developer.*pi-roles\.json.*gemini\/carbon/);
+    const neonLabel = modelLabel(neon);
+    project.write({ [roleFile]: JSON.stringify({ reviewer: neonLabel }) });
     const declined = await project.start({ units, decline: otherReviewer });
     assert.deepEqual(declined.calls, []);
-    assert.match(declined.last, /reviewed by Opus.*claude\/opus.*pi-roles\.json/);
-    const unpaid = await project.start({ units, decline: useKey });
-    assert.deepEqual(unpaid.calls, [], 'the yes to the reviewer is no yes to its cost');
-    assert.ok(unpaid.confirms.some(text => otherReviewer.test(text)) && unpaid.confirms.some(text => useKey.test(text)));
-    const { calls, notices, last } = await project.start({ units });
-    assert.ok(notices.some(text => /google\/gemini-b reviews the code of this run instead of claude\/opus/.test(text)));
-    assert.deepEqual([...new Set(calls.filter(call => call.stage === 'review').map(call => call.model))], ['google/gemini-b']);
-    assert.match(last, /COMMIT-READY/);
-  }));
-
-test('a confirmed reviewer stays after a pause, but a key-based one still needs its yes', () =>
-  resumable(null, async project => {
-    project.write({ '.tl-telar/pi-roles.json': JSON.stringify({ reviewer: 'google/gemini-b' }) });
-    await project.start({ units, fail: call => call.stage === 'final' });
-    assert.equal(project.checkpoint().run.acceptedReviewer, 'google/gemini-b');
-    assert.deepEqual((await project.resume({ decline: useKey })).calls, []);
-    const { calls, confirms, notices, last } = await project.resume();
-    assert.ok(!confirms.some(text => replace.test(text) || otherReviewer.test(text)));
-    assert.ok(confirms.some(text => useKey.test(text)) && notices.some(text => /instead of claude\/opus/.test(text)));
-    assert.deepEqual(calls.map(call => `${call.stage} ${call.model}`).sort(), ['final google/gemini-b', 'final openai-codex/a']);
-    assert.match(last, /COMMIT-READY/);
+    assert.match(declined.last, /gemini\/neon was not confirmed.*nothing was sent/);
+    const { calls, notices, last } = await project.start({ units, fail: call => call.stage === 'final' });
+    assert.match(last, /^Paused.*final gate/);
+    assert.ok(notices.some(text => /gemini\/neon reviews this run instead of gemini\/carbon/.test(text)));
+    assert.deepEqual([...new Set(calls.filter(call => call.stage === 'review').map(call => call.model))], [neonLabel]);
+    assert.equal(project.checkpoint().run.acceptedReviewer, neonLabel);
+    const resumed = await project.resume();
+    assert.deepEqual(resumed.confirms.map(text => text.split('\n')[0]), ['Resume Pi orchestration?']);
+    assert.deepEqual(resumed.calls.map(call => `${call.stage} ${call.model}`).sort(), [`final ${neonLabel}`, `final ${codexLabel}`]);
+    assert.match(resumed.last, /COMMIT-READY/);
   }));
 
 test('the lock is released when the user starts another session during a run', () =>
@@ -665,41 +764,34 @@ test('the lock is released when the user starts another session during a run', (
     assert.equal(project.read(lock), null);
   }));
 
-test('a paused run with Gemini as reviewer asks, then Opus reviews the finished units again', () =>
-  resumable(finalCheckpoint({ repaired: [], counterpart: 'google/gemini-b', architect: 'google/gemini-b', verifier: 'google/gemini-b' }), async project => {
-    project.write({ [auth]: 'reviewed auth\n', [page]: 'reviewed page\n' });
-    const declined = await project.resume({ decline: replace });
+test('a changed reviewer and verifier need new policy approval and invalidate previous unit reviews', () =>
+  resumable(finalCheckpoint(), async project => {
+    project.write({ [auth]: 'reviewed auth\n', [page]: 'reviewed page\n', [roleFile]: JSON.stringify({ reviewer: modelLabel(neon) }) });
+    const before = project.read(checkpointPath);
+    const declined = await project.resume({ decline: /^Approve changed Pi workflow/ });
     assert.deepEqual(declined.calls, []);
-    assert.equal(project.checkpoint().run.counterpart, 'google/gemini-b');
+    assert.equal(project.read(checkpointPath), before);
     const { calls, confirms, last } = await project.resume();
-    assert.match(confirms.find(text => replace.test(text))!, /Reviewer: google\/gemini-b → claude\/opus\nVerifier: google\/gemini-b → claude\/opus/);
+    const approval = confirms.find(text => /^Approve changed Pi workflow/.test(text))!;
+    assert.match(approval, /Previous roles: .*"reviewer":"gemini\/carbon".*"verifier":"gemini\/carbon"/);
+    assert.match(approval, /New roles: .*"reviewer":"gemini\/neon".*"verifier":"gemini\/neon"/);
     assert.ok(reviews(calls).includes('WU-001 Security') && reviews(calls).some(entry => entry.startsWith('WU-002')));
-    assert.ok(calls.every(call => call.model !== 'google/gemini-b'));
+    assert.ok(calls.filter(call => call.stage === 'review').every(call => call.model === modelLabel(neon)));
     assert.match(last, /COMMIT-READY/);
+    assert.equal(project.checkpoint().run.policy?.roles.reviewer, modelLabel(neon));
     assert.ok(!(await project.resume()).confirms.length, 'the run is complete');
   }));
 
-test('a paused run with Gemini as implementer continues with the active model, or with the key after two questions', () =>
-  resumable(finalCheckpoint({ repaired: [], primary: 'google/gemini-b', counterpart: 'openai-codex/a' }), async project => {
-    project.write({ [auth]: 'reviewed auth\n', [page]: 'reviewed page\n' });
-    const stay = await project.resume({ active: 1, decline: useKey });
-    assert.ok(stay.confirms.some(text => replace.test(text) && !text.includes('Implementer')), 'only the reviewer changes');
-    assert.deepEqual(stay.calls, []);
-    const { calls, confirms, last } = await project.resume();
-    assert.match(confirms.find(text => replace.test(text))!, /Implementer: google\/gemini-b → openai-codex\/a/);
-    assert.deepEqual([...new Set(calls.map(call => call.model))].sort(), ['claude/opus', 'openai-codex/a']);
-    assert.match(last, /COMMIT-READY/);
-  }));
-
-test('when Claude cannot run, the run stops with the reason and nobody takes over', () =>
+test('Orchestrate stops when its authorized agy reviewer cannot prove the route', () =>
   resumable(null, async project => {
-    const { calls, last } = await project.start({ units, fail: call => { if (call.model === 'claude/opus') throw new Error('no claude.ai subscription'); return false; } });
-    assert.match(last, /^Paused.*claude\/opus did not answer.*no claude\.ai subscription/);
-    assert.ok(!calls.some(call => ['implement', 'review'].includes(call.stage)));
+    const { calls, last } = await project.start({ units, fail: call => { if (call.model === agyLabel) throw new Error('the active agy route is unproven'); return false; } });
+    assert.match(last, /^Paused.*gemini\/carbon did not answer.*the active agy route is unproven/);
+    assert.ok(!calls.some(call => ['implement', 'review', 'final'].includes(call.stage)));
+    assert.equal(project.read(auth), null);
   }));
 
 test('final review failure never yields complete status', async () => {
-  const state: RunState = { request: 'Update files', plan, phase: 'final', completed: ['WU-001', 'WU-002'], testArgv: ['test'], primary: 'openai-codex/a', counterpart: 'google/gemini-b' };
+  const state: RunState = { request: 'Update files', plan, phase: 'final', completed: ['WU-001', 'WU-002'], testArgv: ['test'], primary: codexLabel, counterpart: agyLabel };
   const noop = async () => {};
   await assert.rejects(advance(state, { persist: noop, design: noop, planReview: noop, approve: noop, implement: noop, validate: noop, review: noop, final: async () => { throw new Error('Final review FAIL'); } }), /Final review FAIL/);
   assert.equal(state.phase, 'final');

@@ -33,13 +33,19 @@ class ReviewError extends Error {
   }
 }
 
-/** Ends a whole process group. Every provider process is started as the leader of its own group. */
+/**
+ * Ends a whole process group. Every provider process is started as the leader of its own group.
+ *
+ * Known limit: a process that started a session of its own is in another group and can outlive the run.
+ * It cannot be found reliably. Its parent may have ended already, then nothing connects it to this run,
+ * macOS has no way to ask for such descendants, and a guess could end a program of the user.
+ */
 function signalGroup(child, signal) {
   if (child.pid === undefined) return;
   try { process.kill(-child.pid, signal); } catch { /* the group is already gone */ }
 }
 
-/** Runs a short command to its end and returns { status, stdout, error }. Nothing it started survives. */
+/** Runs a short command to its end and returns { status, stdout, error }. Nothing in its process group survives. */
 function capture(command, { cwd, ms, abort, env }) {
   if (abort.aborted) return Promise.resolve({ status: null, stdout: '' });
   const child = spawn(command[0], command.slice(1), { cwd, env: childEnv(env), stdio: ['ignore', 'pipe', 'ignore'], detached: true });

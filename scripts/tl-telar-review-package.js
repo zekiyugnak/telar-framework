@@ -202,15 +202,36 @@ function newFilePatch(name, text) {
 function collectPackage(root, { base, paths, context, intent }) {
   const split = (output) => output.split('\0').filter(Boolean);
   const list = (...args) => split(git(root, [...args, '--', ...paths]));
+  const namesOnly = ['--name-only', '-z', '--no-renames', '--no-ext-diff'];
+  const untracked = list('ls-files', '-z', '--others', '--exclude-standard');
+  const selected = paths.length ? [...paths, ...context] : paths;
+  const status = (...revisions) => {
+    const fields = split(git(root, ['diff', '--name-status', '-z', '--no-renames', '--no-ext-diff', ...revisions, '--', ...selected]));
+    const byName = new Map();
+    for (let i = 0; i < fields.length; i += 2) byName.set(fields[i + 1], fields[i]);
+    return byName;
+  };
+  const staged = status('--cached');
+  // A staged deletion can make the recreated working file untracked rather than an unstaged diff.
+  const mixed = [...list('diff', ...namesOnly), ...untracked].filter((name) => staged.has(name));
+  if (mixed.length) throw inputError(`the staged content differs from the working file; stage or unstage it before review: ${mixed.join(', ')}`);
   // Without rename detection a renamed or deleted secret still shows up under its old name.
   const changed = list('diff', '--numstat', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', base)
     .map((entry) => { const [added, , ...name] = entry.split('\t'); return { name: name.join('\t'), hasDiff: added !== '-' }; });
-  const untracked = list('ls-files', '-z', '--others', '--exclude-standard');
   if (!changed.length && !untracked.length) throw inputError('there is no change to review');
   const names = [...changed.map(({ name }) => name), ...untracked];
   const everything = paths.length ? split(git(root, ['diff', '--name-only', '-z', '--no-renames', base]) + git(root, ['ls-files', '-z', '--others', '--exclude-standard'])) : names;
   const notRequested = everything.filter((name) => !names.includes(name));
   names.forEach(checkSecretName);
+  // An ignored replacement is absent from both lists above, whether the deletion is staged or committed after base.
+  const fromBase = status(base);
+  for (const name of [...names, ...context]) {
+    const removed = staged.get(name) === 'D' ? 'is staged for deletion' : fromBase.get(name) === 'D' ? 'was deleted since the review base' : null;
+    if (removed && fs.lstatSync(path.join(root, name), { throwIfNoEntry: false })?.isFile()) {
+      checkSecretName(name);
+      throw inputError(`${name} ${removed} but has a working-tree replacement; remove the replacement or review a scope that excludes this file`);
+    }
+  }
   checkEncrypted(root, [...names, ...context]);
 
   const files = new Map();

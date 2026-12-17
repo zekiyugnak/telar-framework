@@ -200,5 +200,5 @@ async function main() {
   if (result.status !== 'ok') process.exitCode = PRECONDITIONS.includes(result.errorClass) ? 3 : 2;
 }
 
-module.exports = { review, resolveModel, findOutsideReads };
+module.exports = { review, resolveModel, findOutsideReads, parseFindings, checkQuote };
 if (require.main === module) main();

@@ -1,7 +1,8 @@
 {
   "providers": {
     "claude": { "base": true, "adapter": "claude-cli" },
-    "codex": { "adapter": "codex-app-server", "aliases": ["gpt"], "reservePercent": 80, "tiers": "any" },
+    "codex": { "adapter": "codex-app-server", "aliases": ["gpt"], "reservePercent": 80, "freeTiers": ["free"],
+      "paidTiers": ["plus", "pro", "prolite", "business"], "usageTiers": ["self_serve_business_usage_based", "enterprise_cbp_usage_based"] },
     "gemini": { "adapter": "gemini-acp", "reservePercent": 80, "freeTiers": ["free-tier"] },
     "kimi": { "declaredRoute": true }
   },

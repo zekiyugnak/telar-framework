@@ -11,10 +11,8 @@
  * MCP servers are checked as well: the turns use the same flags. Every turn is checked again.
  * Not checked live yet: only a scripted stand-in has run this.
  *
- * Usage credits. `claude -p` never asks before it uses them. Depending on the plan, Fable is billed to credits
- * from the first token, so it only runs when the account says that they are off. The other models run up to 80%
- * of a limit on an account with credits. Remaining risk: the limit is read before a turn, so a single large turn
- * that starts below 80% can pass 100%, and credits then pay for the rest. Only turning credits off prevents that.
+ * Usage credits. `claude -p` never asks before it uses them. The shared runner and shell adapter must receive
+ * an explicit credits-off report; a model choice or a percentage below the limit is not a substitute.
  *
  * Every turn is a process of its own and no session is stored, so a later run starts a new thread and gets
  * its earlier findings in the prompt.
@@ -114,15 +112,17 @@ class ClaudeCli {
     const { report } = await this.converse('/usage', [], { ms: limit, late: new ReviewError(outOfTime ? 'timeout' : 'unavailable', 'claude /usage: no reply') });
     const limits = report?.rate_limits;
     // Only a clear "off" counts here: a missing block can mean that the plan has no credits, or that nothing is known.
-    const creditModels = limits?.extra_usage?.is_enabled === false ? [] : CREDIT_MODELS;
-    if (!limits) return { allowed: null, windows: [], credits: 'unknown', creditModels };
+    const enabled = limits?.extra_usage?.is_enabled;
+    const credits = typeof enabled === 'boolean' ? enabled : 'unknown';
+    const creditModels = credits === false ? [] : CREDIT_MODELS;
+    if (!limits) return { allowed: null, windows: [], credits, creditModels };
     const windows = (limits.limits ?? []).map(({ kind, percent, resets_at: resetsAt = null, scope }) => {
       const label = scope?.model?.display_name?.toLowerCase() ?? '';
       const model = MODELS.find((name) => label.includes(name));
       return { name: kind, ...(model && { model }), usedPercent: percent, resetsAt };
     });
     // The plan covers a request until one of its windows is full, and the runner checks them. A plan without windows is billed by use.
-    return { allowed: windows.length ? true : null, windows, credits: Boolean(limits.extra_usage) && limits.extra_usage.is_enabled !== false, creditModels };
+    return { allowed: windows.length ? true : null, windows, credits, creditModels };
   }
 
   /** There is no stored session to open. The runner then starts a new thread that knows the earlier findings. */

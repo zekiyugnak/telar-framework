@@ -3,9 +3,9 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { registerChangeReview } from "./change-review.ts";
-import { approvePaid, externalModels, tell } from "./external-model.ts";
+import { createAsk, externalModels, tell } from "./external-model.ts";
 import { registerFlow } from "./flow.ts";
-import { modelFamily, paidRoute } from "./model-policy.ts";
+import { piRouteProblem } from "./model-policy.ts";
 import { registerPlanReview } from "./review-command.ts";
 import { registerOrchestration } from "./orchestrate-command.ts";
 import { loadCheckpoint } from "./project-state.ts";
@@ -21,8 +21,7 @@ export default function telarPi(pi: ExtensionAPI) {
   pi.registerCommand("telar-status", {
     description: "Show the Telar Pi model policy and local project state",
     handler: async (_args, ctx) => {
-      const family = modelFamily(ctx.model);
-      const paid = ctx.model && paidRoute(ctx.modelRegistry, ctx.model);
+      const blocked = ctx.model && piRouteProblem(ctx.modelRegistry, ctx.model);
       const state = join(ctx.cwd, ".tl-telar");
       let progress = "Pi run: none";
       try {
@@ -37,15 +36,14 @@ export default function telarPi(pi: ExtensionAPI) {
       const gemini = externalModels(ctx.cwd).some(model => model.provider === "gemini");
       ctx.ui.notify([
         `Telar host: Pi · model: ${ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "none"}`,
-        family ? `Telar model: Pi-native ${family}` : "Telar model unavailable: select native Codex or Gemini with /model.",
-        `Reviewer: Claude Opus through Claude Code, only with a claude.ai subscription (checked when it runs). Gemini through agy: ${gemini ? "allowed here" : "off"}.`,
-        ...(ctx.model ? [paid ? `Billing: ${paid}${family ? " Telar commands ask before they use it." : ""}`
-          : "Billing: the model runs on its sign-in in Pi."] : []),
+        blocked || !ctx.model ? `Telar model unavailable: ${blocked ?? 'select native Codex with ChatGPT OAuth in /model.'}` : 'Telar model: Pi-native Codex with ChatGPT OAuth.',
+        `Reviewer: no Claude on Pi. Gemini through agy: ${gemini ? "allowed here; account route must still be verified" : "off"}.`,
+        "No API key fallback for Telar commands.",
         "GPT models: neither Pi nor Telar checks the ChatGPT plan type here, so a free plan or one that is billed by use is not noticed.",
         `Knowledge base: ${existsSync(join(state, "knowledge")) ? "present" : "not found"}`,
         `Active plan file: ${existsSync(join(state, "plans", "active-plan.md")) ? "present" : "not found"}`,
         progress,
-      ].join("\n"), paid ? "warning" : "info");
+      ].join("\n"), blocked ? "warning" : "info");
     },
   });
 
@@ -72,7 +70,7 @@ export default function telarPi(pi: ExtensionAPI) {
   });
 
   pi.registerCommand("telar-okf", {
-    description: "Use Telar's OKF authoring guidance with native Codex or Gemini",
+    description: "Draft OKF guidance with native Codex on ChatGPT OAuth (no automatic writes)",
     handler: async (args, ctx) => {
       if (!args.trim()) {
         tell(ctx, "Usage: /telar-okf <knowledge task>", "warning");
@@ -82,23 +80,22 @@ export default function telarPi(pi: ExtensionAPI) {
         tell(ctx, "Wait for the current Pi turn to finish before running /telar-okf.", "warning");
         return;
       }
-      if (!ctx.model || !modelFamily(ctx.model)) {
-        tell(ctx, "Telar Pi requires native Codex or Gemini. Select one with /model; no fallback will run.", "error");
+      const selected = ctx.model;
+      const problem = selected ? piRouteProblem(ctx.modelRegistry, selected) : "Select a native Codex model with /model.";
+      if (!selected || problem) {
+        tell(ctx, `Nothing was sent. ${problem}`, "error");
         return;
       }
-      if (!await approvePaid(ctx, [ctx.model])) {
-        tell(ctx, ctx.hasUI ? "Cancelled. Nothing was sent."
-          : `Nothing was sent. ${paidRoute(ctx.modelRegistry, ctx.model)} Telar uses such a model only after a yes, and this mode cannot ask. Run the command in an interactive session, or choose a model with a sign-in.`, "info");
-        return;
+      try {
+        // Pin the checked model for the completion. A queued user turn could use a different active model.
+        const guidance = readFileSync(okfSkill, "utf8").replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "").trim();
+        const content = await createAsk(pi, ctx, ctx.cwd)(selected,
+          `Draft OKF material from the supplied request using the following guidance. No tools or repository access are available; never claim the draft was applied or reviewed.\n\n${guidance}`,
+          args.trim(), { signal: ctx.signal, timeout: 120_000, maxTokens: 8192 });
+        pi.sendMessage({ customType: 'telar-okf', display: true, content: `OKF draft — not applied or independently reviewed\n\n${content}` });
+      } catch (error) {
+        tell(ctx, `OKF draft unavailable: ${error instanceof Error ? error.message : 'unexpected error'}`, "error");
       }
-      // Keep the canonical skill out of ambient discovery: only this guarded command loads it.
-      const guidance = readFileSync(okfSkill, "utf8").replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "").trim();
-      pi.sendUserMessage([
-        "Use the Telar OKF guidance below. Stay in the current Pi model; do not delegate or launch external model CLIs.",
-        "If an adversarial review of the knowledge change is required, report it as pending, not passed: the user can start one with /telar-review.",
-        guidance,
-        `User request: ${args.trim()}`,
-      ].join("\n\n"));
     },
   });
 }

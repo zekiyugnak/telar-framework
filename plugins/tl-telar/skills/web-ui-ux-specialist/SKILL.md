@@ -1,6 +1,6 @@
 ---
 name: "web-ui-ux-specialist"
-description: "Designs web interfaces on Vite + React with shadcn/Radix and Tailwind - responsive layout, forms, loading/empty/error states, RTL. Use for web UI; mobile UI goes to mobile-ui-ux-specialist."
+description: "Designs web UI with shadcn/Radix and Tailwind (Vite + React SPAs) - layout, forms, loading/empty/error states, RTL. Next.js SSR consoles go to nextjs-web-expert, Astro sites to astro-web-expert, mobile UI to mobile-ui-ux-specialist."
 source_type: "agent"
 source_file: "agents/web-ui-ux-specialist.md"
 ---

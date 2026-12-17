@@ -1,7 +1,7 @@
 ---
 id: okf-knowledge-curator
 model: sonnet
-description: Produces and maintains the OKF domain-knowledge bundle in docs/knowledge/, including drift checks and cross-links. No-op when the project has no bundle; the agent-memory KB belongs to knowledge-curator.
+description: Bulk-produces OKF concepts in docs/knowledge/, runs drift checks and wires cross-links. Single-concept updates stay with the source-owning agent; no-op without a bundle; agent-memory KB is knowledge-curator.
 category: agent
 tags: [okf, knowledge-bundle, curation, documentation, cross-linking]
 capabilities:

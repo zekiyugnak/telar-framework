@@ -54,6 +54,16 @@ test('risky code is never reviewed by a model of the provider that wrote it', ()
   assert.deepEqual(names(choose({ risk: 'risky', models: astra })), ['opus', 'astra']);
 });
 
+test('Pi selects independent eligible families, never Claude, and gives all required rubrics', () => {
+  const paths = ['src/auth/session.ts'];
+  const ready = choose({ risk: 'normal', writer: 'sol', host: 'pi', paths });
+  assert.deepEqual(ready.reviewers, [{ family: 'carbon', effort: 'high', via: 'script' }]);
+  assert.equal(ready.risk, 'risky');
+  assert.deepEqual(ready.rubrics.carbon, [...new Set(resolveRoster(paths, undefined, { riskTier: 'critical' }).reviewers.map(entry => entry.rubric))]);
+  assert.deepEqual(choose({ risk: 'risky', writer: 'sol', host: 'pi', paths, models: NONE }).reviewers, []);
+  assert.deepEqual(families({ risk: 'small', writer: 'carbon', host: 'pi' }), ['sol']);
+});
+
 test('without a usable external model Claude reviews and the result says why', () => {
   const small = choose({ risk: 'small', models: NONE });
   assert.deepEqual(small.reviewers, [{ family: 'opus', effort: 'high' }]);

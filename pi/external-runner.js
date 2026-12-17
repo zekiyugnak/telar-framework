@@ -20,7 +20,7 @@ const TIMEOUT_SEC = 540;
 // is still alive then would go on without anyone who could stop it.
 const GRACE_MS = 1500;
 
-async function ask({ family, prompt, sentFiles }) {
+async function ask({ family, prompt, sentFiles, effort }) {
   const cwd = process.cwd();
   let run;
   // A free plan may be read by the provider. As for a plan file in tl-telar-model-ask.js, "allowFreePlan" does not count.
@@ -31,7 +31,7 @@ async function ask({ family, prompt, sentFiles }) {
     throw new ReviewError(problem.errorClass, problem.message);
   };
   return runJob({
-    kind: 'pi', roles: ['planCritic'], host: 'pi', cwd, timeout: TIMEOUT_SEC, family, turn: { beforeTurn },
+    kind: 'pi', roles: ['planCritic'], host: 'pi', cwd, timeout: TIMEOUT_SEC, family, effort, turn: { beforeTurn },
     emptyResult: { answer: null },
     newRequest: () => ({}), checkRequest: (request) => request, useReserve: () => false,
     prepare: ({ root, record }) => {

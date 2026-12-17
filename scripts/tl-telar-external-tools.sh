@@ -582,7 +582,8 @@ paid_usd() {
   # per-task cap at least, so that the session budget still accrues and trips. Never a silent $0.
   local tool="$1" envelope="$2" in_tok="$3" out_tok="$4" model price_in price_out cost_json usd="" cap why=""
   # The adapter refused before it started the program. Such an answer has no `cost`.
-  if jq -e 'type == "object" and has("error_type") and (has("cost") | not)' <<< "$envelope" >/dev/null 2>&1; then echo 0; return 0; fi
+  # jq 1.6 succeeds on empty input with -e alone; only a single parsed refusal can settle at zero.
+  if jq -se 'length == 1 and (.[0] | type == "object" and has("error_type") and (has("cost") | not))' <<< "$envelope" >/dev/null 2>&1; then echo 0; return 0; fi
 
   model=$(jq -r '.model // "unknown"' <<< "$envelope" 2>/dev/null) || model="unknown"
   price_in=$(parse_yaml "adapters.$tool.pricing.input_per_1m")
@@ -769,10 +770,13 @@ cmd_dispatch() {
 
   # Pi never dispatches to an external CLI. Check before auto-routing or health
   # probes, including for adapters with aliases or a generic compat type.
-  if [[ "$(resolve_host)" == "pi" ]]; then
+  local host
+  host=$(resolve_host)
+  if [[ "$host" == "pi" ]]; then
     echo '{"error_type":"external_dispatch_disabled","host":"pi","detail":"Use Pi-native Codex or Gemini; no external CLI fallback is allowed."}'
     return 5
   fi
+  local -x TL_TELAR_HOST="$host"
 
   # Fail-closed dependency check.  jq is needed for adapter envelope parsing
   # (cost extraction). node is needed for the settings, the budget ledger sum,
@@ -802,7 +806,7 @@ cmd_dispatch() {
     [[ -z "$order" ]] && order=$(list_adapters)
     while IFS= read -r cand; do
       [[ -z "$cand" ]] && continue
-      [[ "$cand" == "claude" ]] && continue
+      [[ "$cand" == "claude" || "$cand" == "$host" ]] && continue
       is_known_adapter "$cand" || continue
       [[ "$(parse_yaml "adapters.$cand.enabled")" == "true" ]] || continue
       [[ -f "$(adapter_script_for "$cand")" ]] || continue
@@ -880,6 +884,10 @@ cmd_dispatch() {
       echo "$problem"
       return 5
     fi
+  fi
+  if [[ "$tool" == "$host" ]]; then
+    printf '{"error_type":"same_host","host":"%s","detail":"Use the host-native model instead of launching its external CLI."}\n' "$host"
+    return 5
   fi
   local route
   route=$(route_of "$tool" "$task")
@@ -961,7 +969,7 @@ cmd_dispatch() {
   # (also 124) surface as error_type=timeout in the envelope. If the outer wrapper
   # killed the process before the adapter could emit JSON, synthesise a minimal
   # error envelope so callers always get parseable output.
-  if [[ "$exit_code" -eq 124 ]] && ! echo "$envelope" | jq -e '.tool' >/dev/null 2>&1; then
+  if [[ "$exit_code" -eq 124 ]] && ! jq -se 'length == 1 and (.[0].tool | type == "string")' <<< "$envelope" >/dev/null 2>&1; then
     envelope=$(jq -n \
       --arg tool "$tool" \
       --arg task "$task" \
@@ -1019,10 +1027,11 @@ resolve_host() {
     cfg_host="$(parse_yaml "runtime.host" 2>/dev/null || true)"
     if [[ -n "$cfg_host" && "$cfg_host" != "auto" ]]; then
       host="$cfg_host"
-    elif [[ -n "${CODEX_HOME:-}${CODEX_SANDBOX:-}${CODEX_MODEL:-}" ]]; then
-      host="codex"
-    elif [[ -n "${CLAUDECODE:-}${CLAUDE_CODE:-}" ]]; then
+    elif [[ -n "${CLAUDECODE:-}${CLAUDE_CODE:-}${CLAUDE_CODE_CHILD_SESSION:-}" ]]; then
       host="claude"
+    # CODEX_HOME locates Codex configuration; a different host can also set it.
+    elif [[ -n "${CODEX_SANDBOX:-}${CODEX_MODEL:-}" ]]; then
+      host="codex"
     else
       host="claude"
     fi

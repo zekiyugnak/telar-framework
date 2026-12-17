@@ -1,29 +1,14 @@
 # Telar v0.20.0 for Pi
 
-Claude Code is Telar's main host. In Pi you work with one of Pi's own models, and Claude reviews:
+**Light is the default.** The active Pi model supervises, and task recipes guide its work. Light never starts Orchestrate automatically. Run `/telar-orchestrate <request>` only if you want the explicit workflow with a reviewed plan, scoped writes, and blocking evidence gates.
 
-- **Your model** is a **Codex** (`openai-codex`) or **Gemini** (`google` or `google-vertex`, `gemini-*`) model that you select in Pi. Virtual models are not accepted, because they may pass a request on to another provider.
-- **Claude Opus** reviews what GPT or Gemini wrote. Telar starts it through Claude Code (`claude -p`), only with a confirmed claude.ai subscription. Otherwise the review stops and says why; there is no paid way around it and no other model takes over.
-- **Gemini through `agy`** can join a review when you turned it on in `~/.telar/models.json` and allowed it in the project's `.tl-telar/models.json`. It is off by default.
+## Models, permission, and billing
 
-This is a policy for Telar commands, not a restriction on unrelated Pi packages or commands.
+- **Native Codex:** Sign in with ChatGPT OAuth and select an `openai-codex` model using the native ChatGPT Codex endpoint in Pi. Custom endpoints are not eligible. Start with the newest available Sol if it fits your task; Telar does not hardcode or switch to it. **OAuth is not proof of subscription billing.** Neither Pi nor Telar verifies the account's billing plan. Check your plan before sending private code.
+- **External Gemini (`agy`):** Off by default. The owner must enable Gemini in `~/.telar/models.json` (`{"providers":{"gemini":{"enabled":true}}}`) and grant project read access in the Git-ignored `.tl-telar/models.json` (`{"allow":{"gemini":["read"]}}`). Permission is not route proof. Before sending content, Telar also requires positive verification that the active route is an allowed subscription, and checks the plan and quota. `allowFreePlan` cannot bypass this requirement on Pi.
+- **No Claude or API-key route:** Telar commands on Pi do not start Claude, use native Gemini or virtual models, or fall back to an API key or cloud credentials. This is a Telar command policy, not a restriction on ordinary Pi prompts. Claude Code and Codex host policies are separate.
 
-Experimental: the commands are tested with scripted stand-ins for the models. No live run with a real Codex sign-in in Pi and a real Claude review has been made yet.
-
-## API keys
-
-Pi uses `GEMINI_API_KEY` from your shell by itself, so a Gemini model in Pi may be billed by use although you never configured it. Telar treats every Pi model without a subscription sign-in that way:
-
-- It never selects or starts one by itself, also not when `.tl-telar/pi-roles.json` or a paused run names one.
-- You may still choose one, with `/model`, the role profile or `--reviewer`. Each Telar command that would use it then asks first, every time. "No" is preselected, and without an explicit yes nothing is sent. `pi -p` cannot ask, so `/telar-okf` then sends nothing and prints the reason.
-- In a project with a `.tl-telar/` directory, Telar warns when the session starts with such a model or you switch to one. `/telar-status` shows it as well. Your ordinary Pi prompts still use the model that you selected.
-
-What a sign-in in Pi does not tell:
-
-- **ChatGPT:** neither Pi nor Telar checks the plan type of the `openai-codex` sign-in here. A free plan, or a business plan that is billed by use, is not noticed. Check your plan yourself before you send private code.
-- **Anthropic:** Pi reports that use of a Claude sign-in inside Pi is extra usage, billed per token, and not part of the Claude plan. Telar commands never use such a model; `/telar-status` and the session warning say how it is billed. Telar's own Claude reviews run through Claude Code instead.
-
-API keys are not passed on to Claude Code or `agy`. Pi's Google AI Ultra sign-in is not supported by Telar commands: those requests follow Google's terms for unpaid services, under which Google may read them.
+**P0 / live limit:** The current `agy` adapter cannot prove which sign-in is active. Even if Gemini is enabled and the project allows it, Telar sends no content on that unproven route. Light can still run local checks and must report when independent review did not run. With native Codex as writer, required independent gates block without a positively verified route; Orchestrate cannot reach `COMMIT-READY`. Scripted stand-ins are not evidence of a successful live Pi Orchestrate run. Use only approved synthetic data for any live provider checks.
 
 ## Install from GitHub
 
@@ -39,23 +24,47 @@ pi install git:github.com/zekiyugnak/telar-framework@develop
 
 Install one channel at a time. To follow a newer release, install its tagged GitHub ref. For the development channel, run `pi update --extensions` to fetch updates. Run `pi list` to see the configured source.
 
-Open a new Pi session from the Git root of your project (or run `/reload`) and check `/telar-status`. Sign in to Codex with `/login openai-codex` and select a model with `/model`. For the reviews, install Claude Code and run `claude auth login` with your claude.ai account. `node` must be on your `PATH`. Start Pi from an ordinary terminal: inside a Claude Code session, Telar does not start a second Claude, and the review says so.
+Open Pi from the Git root of your project (or run `/reload`). Use `/login openai-codex`, choose your active model with `/model`, then check `/telar-status`. Keep `.tl-telar/` ignored and untracked for private configuration and run files. Installation itself does not write to `.tl-telar/`.
 
 | Command | Behavior |
 | --- | --- |
-| `/telar-status` | Reports the current model, how it is paid as far as Pi can tell, the reviewer, and the presence of `.tl-telar/knowledge/` and the active plan file. |
-| `/telar-review` | Reviews a code change with the reviewers for its risk. |
-| `/telar-review-plan [--iteration 1\|2\|3] [--reviewer <provider/model>] <plan.md>` | Reviews a specific project-relative Markdown plan with three independent requests to two model families. |
+| `/telar-status` | Reports the active model, route eligibility, whether `agy` is authorized for the project (not proof of its route), and local Telar state. |
 | `/telar-prime` | Displays local Telar knowledge without starting a model turn or injecting it into the conversation. Requires Bash and `jq` when a knowledge base exists. |
-| `/telar-okf <task>` | Loads the canonical OKF authoring guidance explicitly and starts a turn using the selected Codex or Gemini model. Other models are rejected without fallback. |
-| `/telar-orchestrate <request>` | Optional: drafts, reviews, and executes a scoped implementation plan. |
-| `/telar-resume` | Resumes a paused Pi run from its persisted phase. |
+| `/telar-okf <task>` | Uses the active native Codex model on ChatGPT OAuth to draft from the request and OKF guidance. The draft is not applied or independently reviewed. |
+| `/telar-review` | Reviews a change with eligible independent reviewers and risk-based rubrics. |
+| `/telar-review-plan [--iteration 1\|2\|3] [--reviewer <provider/model>] <plan.md>` | Reviews a project-relative Markdown plan with three separate requests across two model families. |
+| `/telar-orchestrate <request>` | Explicitly starts the scoped writing workflow. Required gates block when their evidence or independent reviewer is unavailable. |
+| `/telar-resume` | Continues an incomplete Pi run after checking the saved workflow and candidate evidence. |
 
-Status and prime are local and read-only. Installation writes nothing to `.tl-telar/`. Commands use the current working directory, so run Pi at the project root.
+Status and prime are local and read-only. Review and Orchestrate commands require an idle interactive or RPC session.
 
-## The light flow
+## Light and task recipes
 
-In a project with a `.tl-telar/` directory, Telar adds its short flow reminder (`resources/flows.md`) to Pi's system prompt, with a few lines about Pi. These are suggestions, not rules that Telar enforces. Put your own text in `.tl-telar/flows.md` to replace the reminder; an empty file turns it off. The change counts from the next session.
+With a `.tl-telar/` directory, Telar adds a short [flow reminder](../resources/flows.md) to Pi's system prompt. The reminder and recipes guide the supervisor; they are not a scheduler. To replace the reminder, write `.tl-telar/flows.md`; an empty file disables it. The change takes effect in the next session. Use Light or a standalone command for read-only planning, research, and review.
+
+The [shared recipe catalog](../resources/workflow-recipes.json) includes `bug`, `hotfix`, `feature`, `planning`, `research`, `review`, `refactor`, `test`, `docs`, `dependencies`, `migration`, `recovery`, and `release`. These names describe the work, not the model or permission. Claude Code and Codex can use the catalog as guidance under their own host policies.
+
+In explicit Orchestrate, units in one plan can name different writing recipes. Name a built-in recipe or one of your project's recipes in the request for the draft. Keep task type, difficulty, and risk separate:
+
+| Work-unit field | What it changes |
+| --- | --- |
+| `recipe` | Starting steps for the type of work; defaults to `feature` when omitted. `planning`, `research`, and `review` are read-only and cannot be standalone writing units. |
+| `difficulty` | Native implementation reasoning effort: `easy` requests low, `normal` leaves it at the model default, `hard` requests high. It does not change review requirements. |
+| `risk_tier` | Required review and approval: `trivial`, `standard`, or `critical`. Sensitive paths raise the tier to critical; a recipe cannot lower it. |
+
+To add a named recipe, put an object like this in the Git-ignored, untracked `.tl-telar/workflow-recipes.json`:
+
+```json
+{
+  "ui-docs": {
+    "extends": "docs",
+    "addBefore": ["characterize"],
+    "addAfter": ["browser-proof"]
+  }
+}
+```
+
+`extends` names a built-in recipe. `addBefore` inserts registered steps immediately before the recipe's first `fix`, `build`, or `verify` step. It accepts `understand`, `reproduce`, `root-cause`, `contain`, `scope`, `inspect`, `characterize`, `plan`, and `approval`. `addAfter` currently accepts only `browser-proof`, after local validation and before review. The example requires an approved `.tl-telar/verification.json` with an interactive browser criterion. Read-only recipes cannot add these execution checks. Duplicate and misplaced steps are rejected. Recipes cannot add executable commands or remove or reorder mandatory phases.
 
 ## Review a change
 
@@ -64,55 +73,48 @@ In a project with a `.tl-telar/` directory, Telar adds its short flow reminder (
 /telar-review --risk risky --base main src/auth.ts
 ```
 
-Without `--base`, the uncommitted changes are reviewed, new files included; with it, everything since your branch left that ref. Paths are relative to the Git root. Telar asks for the risk and the purpose of the change, unless you give `--risk`. Pass `risky` yourself for auth, permissions, money, data or migrations; a sensitive file name raises the risk by itself. `--writer claude` says that Claude wrote the change; the default is the family of your current Pi model. `--third carbon` adds Gemini to risky work.
+Without `--base`, the review covers uncommitted changes, including new files. With it, the review compares against the merge base of that ref and `HEAD`. Paths are Git-root-relative. Telar asks for the change's purpose, and asks for risk unless you passed `--risk`. Use `risky` for auth, permissions, money, sensitive data, or migrations; a sensitive filename also raises risk.
 
-The reviewers follow the same rules as in Claude Code. Code by GPT or Gemini always goes to Opus. Risky work gets a second reviewer of another family, or a second fresh Opus when there is none. For a change that Claude wrote, Sol reviews small work alone and risky work next to Opus, as a fresh request to Pi's own GPT sign-in; normal work, and small mobile or database work, goes to Opus. When Sol is not available or its request fails, a fresh Opus takes over once, and the result says so. Files with secrets, or with names of secret files, stop the review before anything is sent.
+`--writer <family>` identifies the actual writer, defaulting to the active model's family. Sol and Astra are both Codex and cannot independently review each other's work. Native Codex can review work from a different family. For Codex-written work, the independent option is authorized `agy` with a verified route. Pi sends each eligible reviewer the applicable rubric set for the risk; it does not substitute a fresh reviewer of the writer's family. Secret checks may stop packaging before anything is sent.
 
-The changed files go to Claude without a separate permission, because Claude is the fixed base of Telar. They go to GPT without a question only when your active model is a GPT model, or when the project allows it with `{"allow":{"codex":["read"]}}` in `.tl-telar/models.json`. Otherwise Telar asks first, with "No" preselected; after a no, Opus reviews instead.
+If no independent reviewer ran, the result is `NOT REVIEWED`. If only part of the work was reviewed, Telar reports that gap. Local checks or the author's own reading do not count as independent review.
 
-The findings appear in the session, so your Pi model can check them against the code. A review can take 10 minutes. If nobody could review, the result says `NOT REVIEWED` and the reason. If part of the change was not reviewed, the notice is a warning that says "incomplete" and names the files. `.tl-telar/` must be in `.gitignore`, because Telar keeps the records of its runs there.
-
-## Standalone plan review
+## Review a plan
 
 ```text
 /telar-review-plan docs/PLAN.md
 /telar-review-plan --iteration 2 docs/PLAN.md
 ```
 
-Run this in an interactive or RPC session, in a Git repository that ignores `.tl-telar/`. The file (maximum 64 KiB) and the original request you enter are sent to the two displayed models. The current model reviews feasibility and completeness; Claude Opus reviews scope. `--reviewer` names another model for that: `claude/fable`, `gemini/carbon` when Gemini is allowed here, or a Pi model of the other family.
+The command asks for the original request and reviews it with the project-relative Markdown file (up to 64 KiB). The active native Codex model reviews feasibility and completeness. The other family reviews scope; the default is `gemini/carbon` through `agy`. `--reviewer` selects another exact eligible `provider/model`, without fallback. A refusal or unavailable counterpart prevents PASS, even if the native reviews run. The models see the supplied brief and plan, not the checkout. Revise before rerunning; a failed third iteration reports escalation, not an override.
 
-All three independent reviews must return valid PASS verdicts. A missing counterpart or a failed review cannot produce PASS, and Telar never substitutes another model. This checks the supplied text only: reviewers cannot inspect the checkout or edit the plan. After a failed pass, revise the plan before re-running it. Iteration 3 reports escalation instead of automatically retrying or overriding the gate.
+## Explicit Orchestrate and resume
 
-## Orchestration
+Use `/telar-orchestrate <request>` from a trusted Git checkout with Bash, Git, `jq`, Node, and an eligible active model. Supply a local validation command as a JSON argv array, for example `["npm", "test"]`. Choose a command you trust that actually tests the work. Telar runs it after applying a unit and again before final acceptance. See the [verification contract](workflow-v2-evidence.md) for named test and browser proof in addition to that command.
 
-Run from the Git root of a trusted project, with Bash, Git, `jq`, a Codex or Gemini model in Pi, and Claude Code with a claude.ai subscription. Use `/telar-orchestrate <request>` and supply a local validation command as a JSON argv array, for example `["npm", "test"]`. Use an actual test command you trust: it runs in the checkout after applying a work unit, and again before final review. Do not use a no-op validator. The model does not control the executable or its arguments.
+1. The architect drafts a design and a scoped plan from the request, the project path inventory, and any planning excerpts you approve. Six design lenses and three plan reviews must pass before you can approve the plan for writes.
+2. Dependency-ready units run one at a time. The developer proposes text changes to exact approved paths. Critical writes need a further confirmation, including on resuming an interrupted critical write. Local validation and the unit's risk-tiered review must pass before dependent work starts.
+3. Final validation and integration review must pass on the same candidate before `COMMIT-READY`. Sensitive changes outside all units and staged versions that differ from reviewed working files can block acceptance. Telar never stages, commits, or pushes.
 
-1. The architect drafts a design and scoped work-unit graph based on the request, project path inventory, and any read-only excerpts you approve for planning. Accepted files from dependencies are read-only context for later work units.
-2. Six design lenses and three plan reviewers must pass before you approve the plan. Critical units require another confirmation before writes. If a critical write was interrupted, `/telar-resume` asks again before it continues.
-3. The shared scheduler selects dependency-ready units **one at a time**. The current model proposes bounded text updates for exact approved paths. Telar applies them, runs local validation, and requires the reviewer, by default Claude Opus, to pass the shared risk-tiered review roster.
-4. A final local validation and cross-model integration review must pass before `COMMIT-READY`. Units whose files or risk tier changed after their review pass their own reviewers again. Uncommitted or staged sensitive changes outside every work unit stop the run, and so does a version of a unit's file that was staged during the run and differs from the reviewed working file. If sensitive files outside every unit were committed during the run, or the checkpoint predates this check, Telar asks to send their old and new contents to the reviewer for a Security review. A rejection stops the run. If sending is refused or a review is impossible, only an explicit yes continues, and `COMMIT-READY` names those files and says whether a review had rejected them. Other outside changes are listed as not reviewed. Telar never stages, commits or pushes.
+The plan, execution table, private checkpoint, and interrupted-write journal live in `.tl-telar/`. A shared lock keeps other Telar sessions out. Pi does not automatically take over a foreign lock; verify its owner has stopped before using your normal recovery procedure. Use `/telar-resume` after fixing a failed check within approved scope. To replace a rejected design or plan before implementation, use `/telar-orchestrate --replan <revised request>` and confirm.
 
-The plan, execution table, and private checkpoint live in `.tl-telar/`. Add `.tl-telar/` to `.gitignore` before starting: Pi refuses to write a checkpoint that is not ignored or is already tracked. The checkpoint contains scoped source snapshots, the start commit and fingerprints of files that already differed from it, for crash-safe replay and final review. To enforce named test/browser proofs in addition to the validation command, configure and approve `.tl-telar/verification.json`; see [the evidence contract](workflow-v2-evidence.md). A shared lock excludes other Telar sessions. A run that ends releases it, also after `/new` or `/reload`. Pi never takes over a foreign lock automatically. If the process was killed and left a lock, verify its owner has stopped before you clear it using your normal Telar recovery procedure.
+The checkpoint records the active supervisor, resolved roles, recipes, validation and approved verification contract, plus model writer provenance. On resume, changes to the effective workflow require approval and affected work must be validated and reviewed again. Missing legacy writer provenance can block resume without discarding the saved work. Reviewers and verifiers must be independent of the recorded families that wrote the candidate.
 
-On a test or review failure, fix the issue within the current approved scope (undo outside changes in both the working file and the Git index) and run `/telar-resume`. Remaining units do not start until the failed gate passes. If design or plan review rejects the draft, use `/telar-orchestrate --replan <revised request>` before implementation; it requires confirmation. Plan drafting, scoped review and the review of outside sensitive files send data to the models shown on screen. Keep secrets out of the request and scope. When Claude cannot run, the run pauses with the reason; `/telar-resume` continues it later.
+### Optional role configuration
 
-### Optional role profile
+`.tl-telar/pi-roles.json` still accepts exact `provider/model` strings. The active model remains supervisor; changing the file does not change the model selected in Pi. The supported Orchestrate keys are:
 
-The active Pi model supervises. By default it also plans and implements; Claude Opus reviews and performs guided browser verification. Override models with `.tl-telar/pi-roles.json`, using exact `provider/model` values and only these keys:
+| Key | Default | Eligible override |
+| --- | --- | --- |
+| `architect` | Active native Codex | An available native Codex OAuth model, or authorized `agy` with a verified route. |
+| `developer` | Active native Codex | An available native Codex OAuth model. |
+| `reviewer` | `gemini/carbon` | An eligible independent `agy` model (e.g. `gemini/neon` or `gemini/hydrogen`), with confirmation before a new run. |
+| `verifier` | Resolved reviewer | An eligible model independent of the developer; used for guided browser verification. |
+| `planCritic` | Resolved reviewer | An eligible independent model for the Orchestrate plan's scope review. |
+| `researcher` | None | Available for role selection; read-only research remains a Light task. |
 
-| Key | Allowed |
-| --- | --- |
-| `architect` | a Codex or Gemini model of Pi, or an external one: `claude/<opus\|fable\|sonnet\|haiku>`, `gemini/<carbon\|neon\|hydrogen>` when Gemini is allowed here |
-| `developer` | a Codex or Gemini model of Pi |
-| `reviewer` | default `claude/opus`; any other model that is allowed for `architect`, but never one of the developer's family |
-| `verifier` | like `architect`, but of another family than the developer |
+Each role accepts an exact `provider/model`, a family choice such as `{"family":"sol","effort":"high"}`, or a list of up to eight ordered choices. A family uses the newest eligible available model; alternatives are considered only from this list. A configured developer effort takes precedence over the unit's difficulty. No choice grants provider or project permission; explicit alternatives do not bypass the route or writer-family checks. Standalone plan review uses `--reviewer` to choose an exact counterpart.
 
-A missing model blocks instead of being replaced. This profile selects models, not provider-specific reasoning levels.
+### Scope limits
 
-With a reviewer other than Opus, Telar warns and asks before the run starts, with "No" preselected. Without a yes the run stops and nothing is sent. The answer counts for that run, also after `/telar-resume`. A model on an API key needs its own yes in every command, and an external model still needs its subscription and permission. Without a `verifier` in the profile, that reviewer also does the browser verification.
-
-A run that was paused by an earlier version may name a Gemini model with an API key, or a reviewer other than Opus that you did not confirm. `/telar-resume` shows which models it would use instead and asks. Opus then reviews the finished units again before `COMMIT-READY`. To keep a Gemini implementer, select that model with `/model` first.
-
-### Pi-specific limits
-
-Pi uses sequential work units and exact text-file scope: at most 8 units, 16 files, 24 KiB per file, and 72 KiB of scoped source. There is no deletion, binary editing, wildcard scope, worktree merge-back, host-switch resume, or unattended permission mode. Design and plan reviewers do not inspect the full checkout; implementation and code review see scoped source, not the whole repo. Every request to Claude is a process of its own with a sign-in and quota check, so a run takes longer than with two Pi models. The shell dispatcher of the external-tools layer rejects external dispatch and legacy role routing on `host: pi` (`TL_TELAR_HOST=pi`); Pi commands use the paths described here. Claude Code and Codex keep separate plugin, CLI, and permission contracts.
+Pi Orchestrate supports at most 8 sequential work units, 16 exact text-file paths, 24 KiB per file, and 72 KiB total scoped source. No deletions, binary editing, wildcard scope, worktree merge-back, host-switch resume, or unattended permission mode. Models receive bounded evidence for their role, not the whole checkout. Pi commands use native completion and the guarded `agy` runner described above; the shared shell dispatcher does not enable legacy external routing on `host: pi`.

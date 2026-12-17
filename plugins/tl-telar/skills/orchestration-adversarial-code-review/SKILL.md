@@ -192,9 +192,11 @@ Overall verdict = PASS **iff Review 1 PASSES AND Review 2 PASSES**. Any FAIL fro
 
 1. Read the developer model from the `Developer Model` column of `.tl-telar/context/execution-state.md` (default `claude`).
 2. Candidates = `cross_model_review.matrix[<developer>]` MINUS `claude` (already used by Review 1) MINUS the developer itself. So developer=`claude` → candidates `[codex, kimi]`; developer=`codex` → `[gemini]`.
-3. Pick the first candidate whose adapter is `enabled: true` AND health passes AND budget allows, then dispatch the WU diff:
-   `scripts/tl-telar-external-tools.sh dispatch --task review --tool <model> --rubric-file <rubric> --spec-file <wu-spec> ...`
-4. If NO candidate is available (none enabled/healthy/in-budget, or the only other model is Claude itself), apply `cross_model_review.on_unavailable` (default `block`) — see enforcement below.
+3. Pick the first candidate whose adapter is `enabled: true` AND health passes AND is not marked `paid: true` in the health answer, then dispatch the WU diff. Skip a candidate with `paid: true` (paid by use with an API key) and ask the owner; dispatch to it only after a yes for this run. Never switch to a paid tool by yourself, also not because a subscription review failed. Repeat `--paths` for every entry of the WU's `file_scope`, so that the reviewer does not see other WUs. `--base` is the commit where the WU started (`.tl-telar/context/wu-<id>-base.txt`); without it only uncommitted work is reviewed. If that file is missing, do not guess a commit and do not leave `--base` out: ask the owner where the WU started:
+   `scripts/tl-telar-external-tools.sh dispatch --task review --tool <model> --worktree <WU worktree, or the repo without isolation> --base <WU start commit> --rubric-file <rubric> --spec-file <wu-spec> --paths <file_scope entry> [--paths ...] --risk-tier <WU risk_tier>`
+   `<rubric>` is a path from the roster (`resources/rubrics/...`); Codex and Gemini accept no other rubric.
+   On a host other than Claude, a review by the `claude` adapter needs no permission of the project: Claude is the fixed base of Telar. Every other model does.
+4. If NO candidate is available (none enabled/healthy/in-budget, or the only other model is Claude itself), or the dispatched review was not done (see "Verdict parsing"), apply `cross_model_review.on_unavailable` (default `block`) — see enforcement below.
 
 ### Recording both reviews
 
@@ -208,7 +210,14 @@ Record both in `.tl-telar/context/execution-state.md` under the WU, e.g. `Review
   > "Cross-model (second) review is required (`cross_model_review.enabled: true`) but no distinct reviewer model is available: `<health/budget reason>`. Options: (1) fix the adapter (auth/budget); (2) set `cross_model_review.on_unavailable: warn_and_proceed` to accept Review-1-only for this run (logged); (3) set `cross_model_review.enabled: false` to disable the second review. Do not proceed silently."
 - **`warn_and_proceed`:** SKIP Review 2 (do NOT re-review with Claude — Review 1 already is Claude), proceed on Review 1 alone, and record a LOUD downgrade in execution-state "Cross-model fallbacks" + the WU's COMMIT-READY line. Never silent.
 
-**Proof-of-execution (audit — catches a bypassed or silently-skipped second review).** When `enabled: true` and `on_unavailable: block`, after Phase 3 confirm `.tl-telar/context/external-tools-budget.jsonl` gained an entry for this WU (proof Review 2 ran) OR a logged downgrade exists. If neither → the required second review did not run: defect, STOP and report. (A WU "reviewed" only by a generic `comprehensive-review:code-reviewer`, bypassing this skill, leaves no ledger entry — this assertion would have caught the E50 silent-skip.)
+**Proof-of-execution (audit — catches a bypassed or silently-skipped second review).** When `enabled: true` and `on_unavailable: block`, after Phase 3 confirm `.tl-telar/context/external-tools-budget.jsonl` gained an entry with `exit_code: 0` for this WU (proof Review 2 ran; a subscription review has `usd: 0`, a failed attempt leaves an entry with another exit code, and `exit_code: null` is only the budget reservation of a paid call) OR a logged downgrade exists. If neither → the required second review did not run: defect, STOP and report. (A WU "reviewed" only by a generic `comprehensive-review:code-reviewer`, bypassing this skill, leaves no ledger entry — this assertion would have caught the E50 silent-skip.)
+
+**A WU with a binary file.** No external reviewer can see an image, a font or a compiled file, so the review ends with `review_incomplete`, which is never a PASS. This is the way out also under `on_unavailable: block`:
+1. Dispatch again with `--paths` for the text files of the WU only. This review must PASS.
+2. Review 1 (Claude) covers the binary file: where it comes from, whether the WU needs it, its type and size.
+3. Record it under the WU, e.g. `R2 codex (PASS, text files only; assets/logo.png: Review 1)`, and name the file in the COMMIT-READY line.
+
+A WU that has no text file at all cannot get a Review 2. Ask the owner, as for any other `block`.
 
 ### Developer-cannot-be-reviewer rule
 
@@ -233,11 +242,17 @@ echo "$envelope" > /tmp/envelope.json
 bash $PLUGIN_ROOT/scripts/tl-telar-external-tools.sh parse-verdict /tmp/envelope.json
 ```
 
-The output is `{verdict: "PASS"|"FAIL"|"UNKNOWN", issues: [...], reason?: "..."}`. UNKNOWN → treat as FAIL with synthetic blocker.
+The output is `{verdict: "PASS"|"FAIL"|"UNKNOWN", issues: [...], base: "<commit>"|null, warnings: [...], reason?: "...", error_type?: "..."}`.
+
+- **PASS with another `base`** than the commit in `wu-<id>-base.txt` → not a PASS of this WU, because commits may be missing from the review. Dispatch again with the right `--base`; without that file ask the owner. Always show `warnings`.
+- **UNKNOWN with `error_type`** → the review was not done (no permission, sign-in, plan, quota, time limit, `review_incomplete`, ...). It says nothing about the change, so it is neither a PASS nor a FAIL: do not loop back to Phase 1. Apply `on_unavailable` and show `reason`. `input_error` is a mistake in the dispatch command; correct the command and dispatch again.
+- **UNKNOWN without `error_type`** → the reviewer answered, but not with one JSON object of the expected shape. Treat as FAIL with synthetic blocker `X1-parse-failure`.
+- **FAIL** → also when the answer says PASS next to a BLOCKING, critical or high finding.
+- **PASS with `issues`** → warnings. Read them: an unverified `critical` or `high` finding of Codex or Gemini is reported this way.
 
 ### Budget circuit breaker integration
 
-Each Review 2 dispatch hits the dispatcher's budget preflight (sub-spec 7). On `cost_limit_exceeded`, treat it as "Review 2 model unavailable" and apply `on_unavailable` (default `block`):
+A Review 2 dispatch to a tool that is paid by use hits the dispatcher's budget preflight (sub-spec 7). Subscription reviews (Codex, Gemini, Kimi) are limited by their quota instead and report `quota`. On `cost_limit_exceeded` or `quota`, treat it as "Review 2 model unavailable" and apply `on_unavailable` (default `block`):
 - `block` (default): STOP + escalate per "Required-mode enforcement" — over-budget never becomes a silent single-review pass.
 - `warn_and_proceed`: skip Review 2, proceed on Review 1, log the cost-cap reason LOUDLY under "Cross-model fallbacks".
 - Either way: NEVER silently degrade — the user must see that the second review did not run.

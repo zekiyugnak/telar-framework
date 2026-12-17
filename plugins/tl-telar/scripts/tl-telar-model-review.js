@@ -6,18 +6,21 @@
  *
  * All paths are relative to the repository root. The change is everything since the branch left
  * --base, including the working tree. Which models may see it is decided by the settings in
- * tl-telar-models.js; nothing is sent without the owner's permission for this project.
+ * tl-telar-models.js; no provider except Claude gets anything without the owner's permission for this project.
+ * Claude is the fixed base of Telar: when another host runs this (--host codex or pi), the change is sent to
+ * Claude without a setting or permission, but only on a claude.ai subscription.
  *
  * An empty finding list means "nothing reported", not "no bugs". `complete` is true only when a
  * finished review saw the whole change (see omitted, notReviewed and notRequested). The result
- * carries no verdict. Without a review, `fallback` names the Claude model that should do it instead.
+ * carries no verdict. Without a review, `fallback` names the Claude model that should do it instead. When Claude
+ * itself failed on another host there is none, and the warning "no_independent_review" says so.
  */
 
 const fs = require('node:fs');
 const path = require('node:path');
 const { parseArgs } = require('node:util');
 const { inputError, resolveBase, checkPath, readRequiredText, collectPackage, writePackage } = require('./tl-telar-review-package');
-const { runJob, installedProgram, parseJson, resolveModel, findOutsideReads, PRECONDITIONS } = require('./tl-telar-model-run');
+const { HOSTS, runJob, installedProgram, parseJson, resolveModel, findOutsideReads, PRECONDITIONS } = require('./tl-telar-model-run');
 const { externalFamilies } = require('./tl-telar-models');
 const { ReviewError } = require('./providers/stdio-rpc');
 const schema = require('../resources/schemas/review-result.schema.json');
@@ -25,12 +28,14 @@ const schema = require('../resources/schemas/review-result.schema.json');
 const USAGE = `Usage: tl-telar-model-review.js --base <ref> --intent <file> --risk small|normal|risky
          [--family ${externalFamilies().join('|')}] [--writer <family>] [--role reviewer|thirdReviewer]
          [--paths <path>]... [--context <path>]... [--rubric <path>]...
-         [--model <full name>] [--effort <effort>] [--timeout <seconds>]
-       tl-telar-model-review.js --resume <run-id> [--timeout <seconds>]
+         [--model <full name>] [--effort <effort>] [--timeout <seconds>] [--host ${Object.keys(HOSTS).join('|')}]
+       tl-telar-model-review.js --resume <run-id> [--timeout <seconds>] [--host ...]
 
 Reviews one change with an external model and prints JSON. Without --family the models of the role are
 tried in order, except those of the provider that wrote the change (--writer). If none delivers, "fallback"
 names the Claude model to use instead.
+--host is who runs Telar (default claude). The models of the host itself are never started from here. On another
+host --family also takes a Claude model (opus); it needs no permission, only a claude.ai subscription.
 Exit codes: 0 reviewed, 2 the run failed, 3 a precondition failed.
 `;
 
@@ -82,7 +87,7 @@ function buildPrompt(opening, { pkg, rubrics, previous, packageInPrompt }) {
     packageInPrompt ? 'The review package is at the end of this message.'
       : 'The review package is the current directory: `intent.md` says what the change is for, `change.patch` is the change, and `files/` holds the changed files after the change plus some context files.',
     RULES,
-    ...rubrics.map((name) => `## Extra security criteria\n\nUse only the criteria of this rubric. Ignore its verdict and output format.\n\n${readRequiredText(PLUGIN_ROOT, name)}`),
+    ...rubrics.map((name) => `## Extra review criteria\n\nUse only the criteria of this rubric, within the limits of "What to report". Ignore its verdict and output format.\n\n${readRequiredText(PLUGIN_ROOT, name)}`),
     opening === 'new_thread' && `## Your earlier findings\n\n${JSON.stringify(previous.findings)}`,
     packageInPrompt && inlinePackage(pkg),
   ].filter(Boolean).join('\n\n');
@@ -153,15 +158,16 @@ async function converse({ askFor, opening, previous, request, work: pkg, package
 
 /** Runs one review. Never throws for a failed review. `command` and the result are those of runJob. */
 function review(options, { command, timing }) {
-  const { cwd, timeout, resume, role, family, effort, model, writer } = options;
+  const { cwd, timeout, resume, role, family, effort, model, writer, host } = options;
   return runJob({
-    kind: 'review', roles: ['reviewer', 'thirdReviewer'], cwd, timeout, resume, role, family, effort, model, writer, turn: { schema },
+    kind: 'review', roles: ['reviewer', 'thirdReviewer'], cwd, timeout, resume, role, family, effort, model, writer, host, turn: { schema },
     emptyResult: { findings: [], complete: false, omitted: [], notReviewed: [], notRequested: [] },
     newRequest: (root) => newRequest(root, options), checkRequest, useReserve: ({ risk }) => risk === 'risky',
     prepare, fill: writePackage, converse,
     secretAdvice: 'If the review does not need it, narrow the change with --paths',
     fallbackWarnings: ({ risk }) => (risk === 'risky' ? [NO_SECOND_FAMILY] : []),
-  }, { command, timing });
+  // Pi kills this process 5 s after it asked it to stop; the provider must have ended before that.
+  }, { command, timing: host === 'pi' ? { graceMs: 1500, ...timing } : timing });
 }
 
 // --- CLI -------------------------------------------------------------------------------------------
@@ -173,12 +179,12 @@ function parseCli(argv) {
   try {
     ({ values } = parseArgs({ args: argv, options: {
       base: text, intent: text, risk: text, family: text, paths: list, context: list, rubric: list,
-      model: text, effort: text, timeout: text, resume: text, writer: text, role: text,
+      model: text, effort: text, timeout: text, resume: text, writer: text, role: text, host: text,
     } }));
   } catch (error) { throw inputError(error.message); }
   const { rubric: rubrics, timeout = String(MAX_TIMEOUT_SEC), ...options } = values;
   if (!/^[1-9]\d*$/.test(timeout) || Number(timeout) > MAX_TIMEOUT_SEC) throw inputError(`--timeout must be 1 to ${MAX_TIMEOUT_SEC} seconds`);
-  if (options.resume !== undefined && (rubrics || Object.keys(options).length > 1)) throw inputError('--resume repeats the settings of the earlier run; only --timeout can be added');
+  if (options.resume !== undefined && (rubrics || Object.keys(options).some((name) => !['resume', 'host'].includes(name)))) throw inputError('--resume repeats the settings of the earlier run; only --timeout and --host can be added');
   return { ...options, rubrics, timeout: Number(timeout), cwd: process.cwd() };
 }
 
@@ -194,5 +200,5 @@ async function main() {
   if (result.status !== 'ok') process.exitCode = PRECONDITIONS.includes(result.errorClass) ? 3 : 2;
 }
 
-module.exports = { review, resolveModel, findOutsideReads };
+module.exports = { review, resolveModel, findOutsideReads, parseFindings, checkQuote };
 if (require.main === module) main();

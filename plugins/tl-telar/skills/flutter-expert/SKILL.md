@@ -1,6 +1,6 @@
 ---
 name: "flutter-expert"
-description: "Flutter and Dart specialist for widgets, state management, platform channels and app structure. Use for Flutter code; React Native work goes to react-native-expert."
+description: "Flutter/Dart specialist for widgets, state management, platform channels and app structure. Building a whole screen from a spec goes to mobile-screen-builder; React Native goes to react-native-expert."
 source_type: "agent"
 source_file: "agents/flutter-expert.md"
 ---

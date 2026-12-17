@@ -93,7 +93,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { inputError, gitRoot, requireLocal, checkSecretText } = require('./tl-telar-review-package');
-const { loadModels, resolveRole, planProblem, providerOf, isBase, externalFamilies } = require('./tl-telar-models');
+const { loadModels, resolveRole, planProblem, providerOf, providerProblem, isBase, externalFamilies } = require('./tl-telar-models');
 const { ReviewError } = require('./providers/stdio-rpc');
 const catalog = require('../resources/models/catalog.json');
 
@@ -106,8 +106,7 @@ const PRECONDITIONS = ['input_error', 'not_enabled', 'not_permitted', 'same_fami
 const NO_NEXT_MODEL = ['input_error', 'secret_blocked', 'paid_route_blocked'];
 /** Every host and the provider whose models it runs itself. */
 const HOSTS = { claude: 'claude', codex: 'codex', pi: 'codex' };
-// Only for Claude on another host, and not a setting. Here the 80% is only a brake for accounts with usage credits:
-// nothing is reserved for risky work, so without credits Claude runs until the limit is used up.
+// Claude on another host is always subscription-only: it must report credits off and has no risk-based quota reserve.
 const CLAUDE_LIMITS = { reservePercent: 80 };
 /** Set in every program that Claude Code starts. */
 const INSIDE_CLAUDE = ['CLAUDECODE', 'CLAUDE_CODE_CHILD_SESSION'];
@@ -297,10 +296,17 @@ async function prepareWork(job, { role, access, ...options }) {
 }
 
 /** Preflight, then the job's own conversation in a new or resumed thread. */
-async function converse(adapter, { job, provider, request, work, workDir, previous, models, record, onThread, save }) {
+async function converse(adapter, { job, root, provider, request, work, workDir, previous, models, record, onThread, save }) {
   const { unproven, quota, available } = await openProvider(adapter, provider);
   record.quota = { before: describeQuota(quota), after: null, credits: quota.credits };
-  checkPlan(models, provider, adapter.activity.plan);
+  const piHost = job.host === 'pi';
+  if (piHost && unproven) throw new ReviewError('paid_route_blocked', `Pi requires proof of the active agy subscription route: ${unproven}`);
+  const planSettings = piHost ? { ...models, allowFreePlan: [] } : models;
+  const requireCreditsOff = (current) => {
+    if (isBase(provider) && current.credits !== false) throw new ReviewError('paid_route_blocked', 'Claude did not confirm usage credits are off; nothing can be sent on this route');
+  };
+  requireCreditsOff(quota);
+  checkPlan(planSettings, provider, adapter.activity.plan);
   const family = { ...catalog.families[request.family], name: request.family };
   const alias = isBase(provider) ? request.family : null; // Claude Code itself resolves "opus" to its newest version
   const model = resolveModel(available, { family, model: previous?.model?.resolved || request.model || alias, effort: request.effort });
@@ -308,7 +314,9 @@ async function converse(adapter, { job, provider, request, work, workDir, previo
   checkQuota(quota, ...use);
   if (unproven) record.warnings.push(`${provider}: ${unproven}`);
   record.model = { family: request.family, requested: request.model, resolved: model, reported: null, effortSent: request.effort };
-  const creditRisk = (now) => (now.credits ? quotaProblem(now, ...use) : undefined);
+  const creditRisk = (now) => isBase(provider) && now.credits !== false
+    ? new ReviewError('paid_route_blocked', 'Claude no longer confirms usage credits are off')
+    : (now.credits ? quotaProblem(now, ...use) : undefined);
   const turn = { ...job.turn, model, effort: request.effort, onThread, creditRisk };
 
   let opening = 'first';
@@ -331,8 +339,17 @@ async function converse(adapter, { job, provider, request, work, workDir, previo
   // uses the quota from just above; a later one, such as a correction, reads what the turns before it left.
   let asked = false;
   const ask = async (prompt) => {
-    checkPlan(models, provider, adapter.activity.plan);
-    if (asked) checkQuota(await adapter.quota(), ...use);
+    if (piHost) {
+      const live = loadModels(root);
+      const denied = providerProblem(live, provider, 'read');
+      if (denied) throw new ReviewError(denied.errorClass, denied.message);
+      checkPlan({ ...live, allowFreePlan: [] }, provider, adapter.activity.plan);
+    } else checkPlan(planSettings, provider, adapter.activity.plan);
+    if (asked) {
+      const now = await adapter.quota();
+      requireCreditsOff(now);
+      checkQuota(now, ...use);
+    }
     asked = true;
     checkSecretText(prompt, 'the prompt');
     record.sentFiles = work.sentFiles;
@@ -396,7 +413,7 @@ async function attempt({ job, root, role, access, models, previous, command, lim
     adapter = new Adapter({ command: program, cwd, deadline, timing: limits, access, scratch });
     watch.adapter = adapter;
     if (watch.interruptedBy) throw new ReviewError('turn_failed', 'interrupted');
-    Object.assign(record, await converse(adapter, { job, provider, request, work, workDir, previous, models, record, onThread, save }));
+    Object.assign(record, await converse(adapter, { job, root, provider, request, work, workDir, previous, models, record, onThread, save }));
     record.status = 'ok';
   } catch (error) {
     const known = error instanceof ReviewError ? error : new ReviewError('turn_failed', `internal error: ${error.message}`);
@@ -463,11 +480,22 @@ function planRun(job, { root, previous, role, access, models }, limits) {
   const { family, effort, model = null, writer, ...own } = previous ? previous.request
     : { ...job.newRequest(access === 'none' ? null : root), ...pick(job, ['family', 'effort', 'model', 'writer']) };
   const asksClaude = !isBase(host) && Object.hasOwn(catalog.families, family ?? '') && isBase(providerOf(family));
+  if (hostName === 'pi') {
+    if (asksClaude) throw new ReviewError('paid_route_blocked', 'Claude is not an external model on Pi');
+    if (access === 'write') throw new ReviewError('paid_route_blocked', 'Pi does not dispatch external writers');
+    if (family && providerOf(family) !== 'gemini') throw new ReviewError('host_model', 'Pi only dispatches an external Gemini model through agy');
+  }
   if ((previous || family !== undefined) && !asksClaude && !externalFamilies().includes(family)) throw inputError(`unknown external model family: ${family}`);
   if (writer !== undefined && !providerOf(writer)) throw inputError(`unknown writer: ${writer}`);
 
   const resolved = resolveRole(models, role, { choice: family && { family, effort }, exclude: writer && providerOf(writer) });
-  const chosen = asksClaude ? [{ ...resolved.claude, provider: providerOf(family) }] : resolved.candidates;
+  const chosen = hostName === 'pi' ? resolved.candidates.filter(({ provider }) => provider === 'gemini')
+    : asksClaude ? [{ ...resolved.claude, provider: providerOf(family) }] : resolved.candidates;
+  if (hostName === 'pi') {
+    const denied = providerProblem(models, 'gemini', 'read');
+    if (denied) throw new ReviewError(denied.errorClass, denied.message);
+    if (!chosen.length) throw new ReviewError('unavailable', 'No eligible external model is assigned on Pi; no fallback will run');
+  }
   let candidates = chosen.map((candidate) => ({
     ...candidate, problem: candidate.provider === host ? hostProblem(candidate) : candidate.problem, request: { ...own, family: candidate.family, effort: effort ?? candidate.effort, model, writer },
   }));
@@ -493,6 +521,10 @@ function toResult({ startedAt, commands, declinedRequests, request, workDir, ...
 /** Names the Claude model that takes over, unless the command is wrong. `request` is {} when there is none yet. */
 function addFallback(record, { job, claude, request = {}, reason, asked = job.family }) {
   if (record.errorClass === 'input_error') return;
+  if (job.host === 'pi') {
+    record.warnings.push('no_independent_review: no external fallback is allowed on Pi');
+    return;
+  }
   // Another host reaches Claude only through this runner, so after Claude there is nobody, nor for a package with a secret.
   if ((job.host ?? 'claude') !== 'claude' && (record.errorClass === 'secret_blocked' || providerOf(asked ?? '') === 'claude')) {
     record.warnings.push(NOBODY_LEFT);

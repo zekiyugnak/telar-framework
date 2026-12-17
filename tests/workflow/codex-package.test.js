@@ -26,7 +26,8 @@ const missingFlags = (line) => {
 test('the Codex text is short, names no version and says what must hold there', () => {
   assert.ok(onCodex.length <= 3500, `${onCodex.length} characters`);
   assert.doesNotMatch(onCodex, /\d+\.\d+|orchestrat/i);
-  for (const rule of [/Experimental/, /no project permission/, /Never start them through the scripts/, /Never add a key/, /no_independent_review/, /Always pass `--host codex`/, /a brake, not a reserve/]) assert.match(onCodex, rule);
+  for (const rule of [/Experimental/, /no project permission/, /Never start them through the scripts/, /Never add a key/, /no_independent_review/, /Always pass `--host codex`/, /explicitly report that usage credits are off/, /If credits are on or unknown, stop/]) assert.match(onCodex, rule);
+  assert.doesNotMatch(onCodex, /a brake, not a reserve|below 80%/);
   assert.match(source, /^S="\$\{CLAUDE_PLUGIN_ROOT\}\/scripts"$/m, 'the generator writes this path from the skill folder');
 });
 

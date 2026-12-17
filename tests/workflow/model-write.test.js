@@ -301,9 +301,9 @@ test('a file that git does not track is copied only when the scope names it, and
 });
 
 test('names that differ only in case or Unicode form stop the job with a clear reason', async () => {
-  for (const [first, second, file] of [['README.md', 'readme.md', 'README.md'], ['src/café.js', 'src/café.js', 'src/café.js'], ['Lib/a.js', 'lib/b.js', 'Lib/a.js']]) {
-    const repo = project({ files: { [file]: 'x\n' } });
-    if (first === 'Lib/a.js') repo.write('lib/b.js', 'x\n');
+  for (const [first, second] of [['README.md', 'readme.md'], ['src/café.js', 'src/café.js'], ['Lib/a.js', 'lib/b.js']]) {
+    const repo = project();
+    for (const name of [first, second]) repo.write(name, 'x\n');
     const id = repo.git('rev-parse', 'HEAD:src/a.js').trim();
     for (const name of [first, second]) repo.git('-c', 'core.precomposeunicode=false', '-c', 'core.ignorecase=false', 'update-index', '--add', '--cacheinfo', `100644,${id},${name}`);
     const { result, events } = await run(repo, edits(FIX));
@@ -468,7 +468,7 @@ test('a patch that is too large is refused', async () => {
   const files = await run(project(), many(31));
   assert.equal(files.result.errorClass, 'patch_rejected');
   assert.match(files.result.error, /31 files changed, and 30 are allowed/);
-  const large = await run(project(), edits({ path: 'src/big.js', text: `// ${'x'.repeat(410_000)}\n` })); // one line: see the same kind of file in models-config.test.js
+  const large = await run(project(), edits({ path: 'src/big.js', repeat: 410_000 })); // Generate the long line inside the fake, not in one argv entry.
   assert.equal(large.result.errorClass, 'patch_rejected');
   assert.match(large.result.error, /KB, and 400 are allowed/);
 });
@@ -661,7 +661,7 @@ test('apply stops when the project moved on after the copy', async () => {
   fs.symlinkSync(SANDBOX, path.join(repo.dir, 'src/n')); // a new file would land outside the project
   fails(() => apply(repo, id), 'input_error', /src\/n is not a directory/);
   // Changes elsewhere do not matter.
-  fs.rmSync(path.join(repo.dir, 'src/n'));
+  fs.unlinkSync(path.join(repo.dir, 'src/n'));
   repo.write('lib/else.js', 'x\n');
   assert.equal(apply(repo, id).status, 'ok');
 });
@@ -744,7 +744,8 @@ test('an apply or revert that is killed at any step, also while it saves its jou
       for (const name of ['renameSync', 'unlinkSync', 'mkdirSync', 'rmdirSync', 'rmSync', 'fsyncSync', 'writeFileSync']) {
         const real = fs[name];
         fs[name] = (...args) => {
-          if ((typeof args[0] === 'number' || args[0].startsWith(${JSON.stringify(repo.dir)})) && (count += 1) === ${n}) {
+          const target = Buffer.isBuffer(args[0]) ? args[0].toString() : args[0];
+          if ((typeof target === 'number' || (typeof target === 'string' && target.startsWith(${JSON.stringify(repo.dir)}))) && (count += 1) === ${n}) {
             if (name === 'writeFileSync') real(args[0], String(args[1]).slice(0, 3), args[2]);
             fs.writeSync(1, name + ' ' + (name === 'renameSync' ? args[1] : args[0]));
             process.kill(process.pid, 'SIGKILL');
@@ -800,7 +801,7 @@ test('after a killed apply or revert every file is whole, and --revert brings th
       let count = 0;
       for (const name of ['renameSync', 'unlinkSync']) {
         const real = fs[name];
-        fs[name] = (...args) => { const file = args.at(-1); if (file.startsWith(${JSON.stringify(`${repo.dir}/${below}`)}) && (count += 1) === ${n}) process.kill(process.pid, 'SIGKILL'); return real(...args); };
+        fs[name] = (...args) => { const target = args.at(-1); const file = Buffer.isBuffer(target) ? target.toString() : target; if (typeof file === 'string' && file.startsWith(${JSON.stringify(`${repo.dir}/${below}`)}) && (count += 1) === ${n}) process.kill(process.pid, 'SIGKILL'); return real(...args); };
       }
       require(${JSON.stringify(SCRIPT)}).settle(${JSON.stringify(repo.dir)}, ${JSON.stringify(id)}, ${JSON.stringify(action)}, { reviewedBy: 'opus' });`;
     const { signal, stderr } = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8' });

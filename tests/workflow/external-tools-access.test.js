@@ -72,7 +72,7 @@ const CREDITS_OFF = { limits: WINDOWS, extra_usage: { is_enabled: false } };
 const PASS_TEXT = JSON.stringify({ verdict: 'PASS', issues: [], summary: 'fine' });
 
 /** A repository with its external-tools.yaml and the owner's settings, and functions that call the dispatcher in it. */
-function setup({ yaml, providers = {}, settings = ALLOW_ALL, scenario = {}, auth = SUBSCRIPTION, text = PASS_TEXT, reply = {} }) {
+function setup({ yaml, providers = {}, settings = ALLOW_ALL, scenario = {}, auth = SUBSCRIPTION, text = PASS_TEXT, reply = {}, host = 'claude' }) {
   const repo = project({ settings });
   const program = (provider) => {
     const [node, fake, json] = command(repo, provider, scenario);
@@ -83,7 +83,7 @@ function setup({ yaml, providers = {}, settings = ALLOW_ALL, scenario = {}, auth
   repo.write('.tl-telar/external-tools.yaml', yaml);
   fs.writeFileSync(CLI_LOG, '');
   fs.writeFileSync(CLI_REPLY, JSON.stringify({ auth, text, limits: CREDITS_OFF, ...reply }));
-  const env = { ...process.env, ...KEYS, PATH: `${BIN}:${process.env.PATH}`, CLAUDE_PROJECT_DIR: repo.dir, TL_TELAR_HOST: 'codex',
+  const env = { ...process.env, ...KEYS, PATH: `${BIN}:${process.env.PATH}`, CLAUDE_PROJECT_DIR: repo.dir, TL_TELAR_HOST: host,
     GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' };
   delete env.CLAUDE_PLUGIN_ROOT;
   const bash = (script, ...args) => {
@@ -119,7 +119,7 @@ const OPTED_IN = { enabled: true, paidRouteOptIn: true };
 const GLM_OPTED_IN = { ...OPTED_IN, baseUrl: ENDPOINT, authEnvVar: 'MOONSHOT_API_KEY' };
 const ON = { enabled: true };
 const KIMI = { yaml: 'adapters: { kimi: { enabled: true } }\n', providers: { kimi: { enabled: true, route: 'subscription' } }, settings: { allow: { kimi: ['read', 'write'] } } };
-const CLAUDE = { yaml: 'adapters: { claude: { enabled: true } }\n' };
+const CLAUDE = { yaml: 'adapters: { claude: { enabled: true } }\n', host: 'codex' };
 const GLM = { yaml: COMPAT, providers: { glm: GLM_OPTED_IN }, settings: { allow: { glm: ['read', 'write'] } } };
 /** The reviewers that get the diff from Telar in one prompt. */
 const PROMPTED = { kimi: KIMI, claude: CLAUDE, glm: GLM };
@@ -141,6 +141,20 @@ test('a Codex review runs on the App Server without any key and costs nothing in
   assert.deepEqual(run.calls(), [], 'no other program is started');
   assert.deepEqual(run.ledger().map(({ tool, usd, exit_code: code }) => ({ tool, usd, code })), [{ tool: 'codex', usd: 0, code: 0 }]);
   assert.deepEqual(fs.readdirSync(path.join(run.dir, '.tl-telar/temp')), ['envelope.json'], 'the copy of the spec is removed');
+});
+
+test('a Codex host cannot start an external Codex review explicitly, via auto, or via the direct adapter', () => {
+  const run = codex({ host: 'codex' });
+  const explicit = run.review('codex');
+  const auto = run.review('auto');
+  delete run.env.TL_TELAR_HOST;
+  run.env.CODEX_SANDBOX = 'seatbelt';
+  for (const name of ['CLAUDECODE', 'CLAUDE_CODE', 'CLAUDE_CODE_CHILD_SESSION']) delete run.env[name];
+  const direct = run.adapter('codex', 'review', '--worktree', run.dir, '--rubric-file', RUBRIC, '--spec-file', SPEC);
+  assert.deepEqual([explicit.status, explicit.json?.error_type], [5, 'same_host']);
+  assert.equal(auto.status, 2);
+  assert.deepEqual([direct.status, direct.json?.error_type], [1, 'same_host']);
+  assert.deepEqual([run.started(), run.calls()], [[], []]);
 });
 
 test('a Gemini review runs through agy without any key', () => {
@@ -374,9 +388,17 @@ test('a review with one prompt runs outside of the project, where no other file 
     assert.ok(path.relative(run.dir, cwd).startsWith('..'), tool);
     assert.deepEqual(files, tool === 'kimi' ? ['review.md'] : [], tool);
   }
-  const run = start(CLAUDE);
-  assert.equal(run.implement('claude').status, 0);
-  assert.equal(work(run)[0].cwd, run.dir, 'Claude still writes in the worktree');
+  const run = setup({ ...CLAUDE, reply: { writeFile: 'implementation.txt' } });
+  const result = run.implement('claude');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const [call] = work(run);
+  assert.equal(call.cwd, run.dir, 'Claude still writes in the worktree');
+  assert.equal(call.prompt, fs.readFileSync(SPEC, 'utf8'));
+  assert.ok(call.args.includes('--restricted'), 'project settings cannot change the verified payment route');
+  assert.ok(call.args.includes('--safe-mode'));
+  assert.ok(call.args.includes('--strict-mcp-config'));
+  assert.equal(call.args[call.args.indexOf('--permission-mode') + 1], 'acceptEdits');
+  assert.equal(run.git('show', 'HEAD:implementation.txt').trim(), 'made by the model');
 });
 
 test('a work unit in a linked worktree uses the permission of the main checkout', () => {
@@ -477,14 +499,17 @@ test('kimi.sh started directly asks for the same settings', () => {
 
 test('Claude on another host runs on a subscription only and sees no key', () => {
   const yaml = 'adapters: { claude: { enabled: true, model: opus } }\n';
-  const run = setup({ yaml });
+  const run = setup({ yaml, host: 'codex' });
   assert.equal(run.verdict(run.review('claude')).verdict, 'PASS');
   assert.equal(run.health().claude.status, 'ready');
+  const [{ args }] = work(run);
+  assert.ok(args.includes('--restricted') && args.includes('--safe-mode') && args.includes('--strict-mcp-config'));
+  assert.equal(args[args.indexOf('--tools') + 1], '', 'the review only needs the supplied prompt');
   assert.deepEqual(run.calls().flatMap(({ env }) => Object.keys(env).filter((name) => name.startsWith('ANTHROPIC_'))), []);
   assert.deepEqual(run.calls().flatMap(({ env }) => sentinels(env)), []);
 
   for (const auth of [{ ...SUBSCRIPTION, authMethod: 'api_key' }, { ...SUBSCRIPTION, apiProvider: 'bedrock' }, { ...SUBSCRIPTION, subscriptionType: null }, { loggedIn: false }, 'nonsense']) {
-    const blocked = setup({ yaml, auth });
+    const blocked = setup({ yaml, auth, host: 'codex' });
     assert.equal(blocked.review('claude').json.error_type, 'adapter_unhealthy');
     const direct = blocked.bash(path.join(ADAPTERS, 'claude.sh'), 'review', '--worktree', blocked.dir, '--rubric-file', RUBRIC, '--spec-file', SPEC);
     assert.deepEqual([direct.status, direct.json.error_type], [1, 'paid_route_blocked']);
@@ -494,17 +519,19 @@ test('Claude on another host runs on a subscription only and sees no key', () =>
 
 test('Claude on another host is not started when usage credits could pay', () => {
   const withModel = (model) => `adapters: { claude: { enabled: true${model && `, model: ${model}`} } }\n`;
-  const notSaid = { limits: WINDOWS }; // no word about credits: they only matter for the models that they can pay from the start
+  const notSaid = { limits: WINDOWS }; // quota windows are not proof that credits are off
+  const unknown = /does not say whether usage credits are off.*Run \/usage/;
   const blocked = [
     ['credits on', 'opus', { limits: WINDOWS, extra_usage: { is_enabled: true } }, /credits are on.*Turn usage credits off/],
-    ['credits unknown', 'opus', null, /does not say whether usage credits are off.*Run \/usage/],
-    ['Fable', 'fable', notSaid, /pay for fable.*Set the model to opus or sonnet/],
-    ['Fable by its full name', 'claude-Fable-5', notSaid, /pay for claude-Fable-5/],
-    ['no model', '', notSaid, /No model is set.*Set the model to opus or sonnet/],
+    ['missing usage report', 'opus', null, unknown],
+    ['missing credit block on Opus', 'opus', notSaid, unknown],
+    ['missing credit block on Fable', 'fable', notSaid, unknown],
+    ['missing credit block with default model', '', notSaid, unknown],
+    ['non-boolean credit state', 'opus', { limits: WINDOWS, extra_usage: { is_enabled: 'false' } }, unknown],
     ['no limits of a plan', 'opus', { limits: [], extra_usage: { is_enabled: false } }, /does not confirm that the plan covers/],
   ];
   for (const [name, model, limits, expected] of blocked) {
-    const run = setup({ yaml: withModel(model), reply: { limits } });
+    const run = setup({ yaml: withModel(model), host: 'codex', reply: { limits } });
     for (const result of [run.review('claude'), run.implement('claude')]) {
       assert.deepEqual([result.status, result.json?.error_type], [1, 'paid_route_blocked'], `${name}: ${result.stdout}`);
       assert.match(result.json.detail, expected, name);
@@ -513,8 +540,8 @@ test('Claude on another host is not started when usage credits could pay', () =>
     assert.equal(run.calls().filter(({ isUsage }) => isUsage).length, 2, name);
     assert.deepEqual(run.calls().flatMap(({ env }) => sentinels(env)), [], 'the check sees no key');
   }
-  for (const [model, limits] of [['opus', CREDITS_OFF], ['fable', CREDITS_OFF], ['', CREDITS_OFF], ['opus', notSaid], ['claude-opus-4-8', notSaid]]) {
-    const run = setup({ yaml: withModel(model), reply: { limits } });
+  for (const model of ['opus', 'fable', '', 'claude-opus-4-8']) {
+    const run = setup({ yaml: withModel(model), host: 'codex' });
     const result = run.review('claude');
     assert.equal(run.verdict(result).verdict, 'PASS', `${model}: ${result.stdout}`);
     assert.equal(work(run).length, 1);
@@ -588,11 +615,15 @@ for (const { tool, yaml, settings, optIn, start, program, key, as } of [gemini, 
     const priced = yaml.replace('enabled: true', 'enabled: true, pricing: { input_per_1m: 1, output_per_1m: 2 }');
     const spent = (reply, text = priced) => {
       const run = setup({ yaml: `${text}budget: { per_task_usd: 3.5 }\n`, providers: { [tool]: { ...optIn } }, settings, reply });
-      start(run);
+      const response = start(run);
       assert.equal(work(run).length, 1);
       const [reserved, settled, ...more] = run.ledger();
       assert.deepEqual([reserved.usd, reserved.exit_code, settled.id, more], [3.5, null, reserved.id, []], 'the cap is reserved, then corrected');
       assert.equal(Number(run.bash(DISPATCHER, 'budget-status').json.session_total_usd), settled.usd, 'the reservation is not counted on top');
+      if (reply.hang) {
+        assert.equal(response.json?.error_type, 'timeout', `${response.status}: ${response.stdout} ${response.stderr}`);
+        assert.equal(settled.usd, 3.5, `${response.status}: ${response.stdout} ${response.stderr}`);
+      }
       return [settled.usd];
     };
     assert.deepEqual(spent({}), [0.2]);

@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { spawn, spawnSync, execFileSync } = require('node:child_process');
-const { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } = require('node:fs');
+const { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } = require('node:fs');
 const { once } = require('node:events');
 const { tmpdir, homedir } = require('node:os');
 const { createServer } = require('node:http');
@@ -16,7 +16,7 @@ const root = process.env.TELAR_PACKAGE_ROOT ? resolve(process.env.TELAR_PACKAGE_
 // of 15 s used to kill a healthy run there, at whatever step it had reached.
 const stepLimit = 180_000;
 
-test('Pi loads Telar commands, uses sign-ins and Claude Code only, and never starts a key-based model by itself', async () => {
+test('Pi loads Telar commands, runs native OAuth fixtures and independently gated agy fixtures, and refuses key routes', async () => {
   const temp = mkdtempSync(join(tmpdir(), 'telar-pi-'));
   const home = join(temp, 'home');
   const project = join(temp, 'project');
@@ -24,7 +24,15 @@ test('Pi loads Telar commands, uses sign-ins and Claude Code only, and never sta
   const bin = join(temp, 'bin');
   for (const dir of [home, project, config, bin]) mkdirSync(dir);
   execFileSync('git', ['init', '-q', project]);
-  writeFileSync(join(config, 'settings.json'), JSON.stringify({ packages: [root] }));
+  // Copy the assembled package. Only its small external process entrypoint is substituted:
+  // an isolated controller smoke can prove independent gate behavior without asserting real agy billing proof.
+  const fixturePackage = join(temp, 'package');
+  mkdirSync(fixturePackage);
+  for (const name of ['package.json', 'pi', 'scripts', 'skills', 'resources']) {
+    cpSync(join(root, name), join(fixturePackage, name), { recursive: true });
+  }
+  for (const name of ['pi/external-runner.js', 'resources/workflow-recipes.json', 'scripts/tl-telar-workflow-recipes.js']) assert.ok(existsSync(join(fixturePackage, name)), name);
+  writeFileSync(join(config, 'settings.json'), JSON.stringify({ packages: [fixturePackage] }));
 
   // A local provider for the one prompt that really leaves Pi: it shows what Pi sends.
   const sent = [];
@@ -48,19 +56,24 @@ test('Pi loads Telar commands, uses sign-ins and Claude Code only, and never sta
   // below handles every other prompt locally before a provider request can be made.
   // Google has no entry of its own for a key: Pi finds GEMINI_API_KEY in the environment.
   const providers = Object.fromEntries(['anthropic', 'openai-codex', 'google'].map(provider => [
-    provider, { ...(provider !== 'google' && { apiKey: 'test-only' }), baseUrl: `${localUrl}/${provider}` },
+    provider, { ...(provider !== 'google' && { apiKey: 'test-only' }), ...(provider !== 'openai-codex' && { baseUrl: `${localUrl}/${provider}` }) },
   ]));
   providers['telar-local'] = { apiKey: 'test-only', baseUrl: `${localUrl}/local`, api: 'openai-completions', models: [{ id: 'm' }] };
   writeFileSync(join(config, 'models.json'), JSON.stringify({ providers }));
   const capture = join(temp, 'capture.ts');
   const calls = join(temp, 'review-calls.jsonl');
   const stages = join(temp, 'orchestration-calls.jsonl');
-  const claudeEnv = join(temp, 'claude-env.jsonl');
+  const forbidden = join(temp, 'forbidden-provider.log');
+  const okf = join(temp, 'okf-calls.jsonl');
   const answers = join(temp, 'answers.js');
   let browserFixture;
-  // What the stand-ins for Pi's own models and for Claude Code answer. No model runs.
+  // What stand-ins answer at the approved dispatch boundary. The real agy adapter is tested separately for an unproven route.
   writeFileSync(answers, `const { appendFileSync } = require('node:fs');
       module.exports = (model, context) => {
+        if (context.systemPrompt.startsWith('Draft OKF material')) {
+          appendFileSync(${JSON.stringify(okf)}, JSON.stringify({ model: model.provider, prompt: context.messages[0].content }) + '\\n');
+          return { stopReason: 'stop', content: [{ type: 'text', text: 'OKF example' }] };
+        }
         const input = JSON.parse(context.messages[0].content);
         const stage = /^Telar orchestration: (\u005cw+)\./.exec(context.systemPrompt)?.[1];
         if (stage) {
@@ -80,12 +93,20 @@ test('Pi loads Telar commands, uses sign-ins and Claude Code only, and never sta
             verdict: 'PASS', blockers: [], advisories: [], reviewed_files: [input.planPath] }) }] };
       };
   `);
+  writeFileSync(join(fixturePackage, 'pi/external-runner.js'), `const fs = require('node:fs');
+  const { family, prompt } = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+  if (!['carbon', 'neon', 'hydrogen'].includes(family)) throw new Error('Unexpected external fixture model: ' + family);
+  const [systemPrompt, content] = prompt.split('\\n\\n## Input (JSON)\\n\\n');
+  const result = require(${JSON.stringify(answers)})({ provider: 'gemini' }, { systemPrompt, messages: [{ content }] });
+  process.stdout.write(JSON.stringify({ status: 'ok', answer: JSON.parse(result.content[0].text) }));`);
   writeFileSync(capture, `import { createRequire } from 'node:module';
   const answer = createRequire(import.meta.url)(${JSON.stringify(answers)});
   export default function (pi) {
     pi.on('session_start', (_event, ctx) => {
       const isUsingOAuth = ctx.modelRegistry.isUsingOAuth.bind(ctx.modelRegistry);
-      ctx.modelRegistry.isUsingOAuth = model => model.provider === 'openai-codex' || isUsingOAuth(model); // a real sign-in needs an account
+      const authStatus = ctx.modelRegistry.getProviderAuthStatus.bind(ctx.modelRegistry);
+      ctx.modelRegistry.isUsingOAuth = model => model.provider === 'openai-codex' || isUsingOAuth(model);
+      ctx.modelRegistry.getProviderAuthStatus = provider => provider === 'openai-codex' ? { configured: true, source: 'stored' } : authStatus(provider);
       ctx.modelRegistry.complete = async (model, context) => answer(model, context);
     });
     pi.on('input', (event, ctx) => {
@@ -94,24 +115,9 @@ test('Pi loads Telar commands, uses sign-ins and Claude Code only, and never sta
       return { action: 'handled' };
     });
   }`);
-  writeFileSync(join(bin, 'claude'), `#!/usr/bin/env node
-  const { appendFileSync, readFileSync } = require('node:fs');
-  const send = message => process.stdout.write(JSON.stringify({ session_id: 's-' + process.pid, ...message }) + '\\n');
-  appendFileSync(${JSON.stringify(claudeEnv)}, JSON.stringify(Object.keys(process.env)) + '\\n');
-  if (process.argv[2] === 'auth') {
-    process.stdout.write(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', subscriptionType: 'max' }));
-  } else {
-    const prompt = readFileSync(0, 'utf8');
-    send({ type: 'system', subtype: 'init', apiKeySource: 'none', tools: ['Read', 'Grep', 'Glob'], mcp_servers: [] });
-    let result = 'usage';
-    if (prompt === '/usage') send({ type: 'assistant', message: { model: '<synthetic>', content: [] }, usage_report: { rate_limits: { limits: [{ kind: 'session', percent: 10 }], extra_usage: { is_enabled: false } } } });
-    else {
-      const [systemPrompt, content] = prompt.split('\\n\\n## Input (JSON)\\n\\n');
-      result = require(${JSON.stringify(answers)})({ provider: 'claude' }, { systemPrompt, messages: [{ content }] }).content[0].text;
-      send({ type: 'assistant', message: { model: 'claude-opus-9-1', content: [{ type: 'text', text: result }] } });
-    }
-    send({ type: 'result', subtype: 'success', is_error: false, result, usage: {}, permission_denials: [] });
-  }
+  for (const program of ['claude', 'agy', 'codex']) writeFileSync(join(bin, program), `#!/usr/bin/env node
+  require('node:fs').appendFileSync(${JSON.stringify(forbidden)}, ${JSON.stringify(program)} + '\\n');
+  process.exitCode = 1;
   `, { mode: 0o755 });
 
   const env = { PATH: `${bin}${delimiter}${process.env.PATH}`, HOME: home, PI_CODING_AGENT_DIR: config, GEMINI_API_KEY: 'test-only',
@@ -122,7 +128,6 @@ test('Pi loads Telar commands, uses sign-ins and Claude Code only, and never sta
   const closed = once(child, 'close');
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
   let id = 0;
-  let allowKey = false; // the answer to "Use a model that may be billed by use?"
 
   async function request(command, brief) {
     const requestId = String(++id);
@@ -140,7 +145,7 @@ test('Pi loads Telar commands, uses sign-ins and Claude Code only, and never sta
         if (event.type === 'extension_ui_request') {
           if (event.method === 'notify') notifications.push(event);
           if (event.method === 'input' || event.method === 'select' || event.method === 'confirm') {
-            const answer = event.method === 'select' ? { value: allowKey && /billed by use/.test(event.title) ? 'Yes' : event.options[0] } // Enter takes the first one
+            const answer = event.method === 'select' ? { value: event.options[0] } // Enter takes the first one
               : event.method === 'confirm' ? { confirmed: true } : brief ? { value: brief } : { cancelled: true };
             child.stdin.write(JSON.stringify({ type: 'extension_ui_response', id: event.id, ...answer }) + '\n');
           }
@@ -162,7 +167,7 @@ test('Pi loads Telar commands, uses sign-ins and Claude Code only, and never sta
     assert.ok(!data.commands.some(command => command.name === 'skill:okf-knowledge-authoring'));
 
     const status = await prompt('/telar-status');
-    assert.match(status.notifications[0].message, /Telar host: Pi.*\n.*\nReviewer: Claude Opus.*claude\.ai subscription.*agy: off/);
+    assert.match(status.notifications[0].message, /Telar host: Pi.*\n.*\nReviewer: no Claude on Pi.*agy: off/);
     const prime = await prompt('/telar-prime');
     assert.match(prime.notifications[0].message, /No \.tl-telar\/knowledge directory/);
     assert.ok(!existsSync(join(project, '.tl-telar')), 'Preview commands must not create Telar state');
@@ -198,27 +203,19 @@ test('Pi loads Telar commands, uses sign-ins and Claude Code only, and never sta
       await select(provider, id => id.startsWith(prefix));
       const blocked = await prompt('/telar-okf should not reach an agent');
       assert.deepEqual(blocked.notifications.map(item => item.notifyType), ['error']);
-      assert.match(blocked.notifications[0].message, /no fallback will run/);
+      assert.match(blocked.notifications[0].message, /Nothing was sent/);
     }
 
-    for (const [provider, prefix] of [['openai-codex', 'gpt-'], ['google', 'gemini-']]) {
-      const { notifications } = await select(provider, id => id.startsWith(prefix));
-      if (provider === 'google') {
-        assert.match(notifications.at(-1).message, /\(GEMINI_API_KEY\), which may be billed by use/, 'this is what Pi itself says about the key');
-        assert.match((await prompt('/telar-okf Check example citations')).notifications.at(-1).message, /Nothing was sent/);
-      }
-      allowKey = true;
-      const allowed = await prompt('/telar-okf Check example citations');
-      allowKey = false;
-      assert.equal(allowed.notifications.length, 1);
-      assert.match(allowed.notifications[0].message, /# okf-knowledge-authoring/);
-      assert.match(allowed.notifications[0].message, /User request: Check example citations/);
-    }
+    await select('google', id => id.startsWith('gemini-'));
+    assert.match((await prompt('/telar-okf Check example citations')).notifications.at(-1).message, /Nothing was sent/);
+    await select('openai-codex', id => id.startsWith('gpt-'));
+    await prompt('/telar-okf Check example citations');
+    assert.deepEqual(readFileSync(okf, 'utf8').trim().split('\n').map(JSON.parse), [{ model: 'openai-codex', prompt: 'Check example citations' }]);
 
     // `pi -p` has no dialogs and drops notifications: the reason must still be seen, and nothing may be sent.
     const printed = spawnSync(process.env.PI_BIN || 'pi', ['--offline', '--no-session', '--provider', 'google', '--model', 'gemini-2.5-flash', '-p', '/telar-okf Check example citations'],
       { cwd: project, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: stepLimit });
-    assert.match(printed.stderr, /Nothing was sent.*google\/gemini-2\.5-flash.*GEMINI_API_KEY.*cannot ask/, JSON.stringify(printed));
+    assert.match(printed.stderr, /Nothing was sent.*native ChatGPT Codex endpoint/, JSON.stringify(printed));
 
     const planText = 'Implement a small feature and prove its behavior with a bounded regression test.\n';
     writeFileSync(join(project, 'plan with spaces.md'), planText);
@@ -231,18 +228,22 @@ test('Pi loads Telar commands, uses sign-ins and Claude Code only, and never sta
       assert.ok(response.notifications.some(item => item.notifyType === 'error'), `Expected rejection of ${arg}`);
     }
     await select('google', id => id === 'gemini-2.5-flash');
-    assert.match((await prompt('/telar-review-plan plan with spaces.md')).notifications.at(-1).message, /Nothing was sent/);
+    assert.match((await prompt('/telar-review-plan plan with spaces.md')).notifications.at(-1).message, /not available|native/);
     await select('openai-codex', id => id.startsWith('gpt-'));
-    assert.match((await prompt('/telar-review-plan --reviewer google/gemini-2.5-flash plan with spaces.md')).notifications.at(-1).message, /Nothing was sent/);
-    assert.match((await prompt('/telar-review-plan plan with spaces.md')).notifications.at(-1).message, /cancelled/i);
+    assert.match((await prompt('/telar-review-plan --reviewer google/gemini-2.5-flash plan with spaces.md')).notifications.at(-1).message, /not available/);
+    assert.match((await prompt('/telar-review-plan plan with spaces.md')).notifications.at(-1).message, /not available/);
     assert.ok(!existsSync(calls), 'Invalid input, missing models, and cancelled review must not contact a provider');
 
     writeFileSync(join(project, '.gitignore'), '.tl-telar/\nnode_modules/\n');
+    mkdirSync(join(home, '.telar'), { recursive: true });
+    writeFileSync(join(home, '.telar/models.json'), JSON.stringify({ providers: { gemini: { enabled: true, paidTiers: ['fixture-paid'], program: join(bin, 'agy') } } }));
+    writeFileSync(join(project, '.tl-telar/models.json'), '{"allow":{"gemini":["read"]}}');
+    assert.match((await prompt('/telar-review-plan plan with spaces.md')).notifications.at(-1).message, /cancelled/i);
     const reviewed = await prompt('/telar-review-plan --iteration 2 plan with spaces.md', 'Add the feature with a regression test.');
     assert.match(reviewed.notifications.at(-1).message, /PASS \(iteration 2 of 3\)/);
     const recorded = readFileSync(calls, 'utf8').trim().split('\n').map(line => JSON.parse(line));
     assert.deepEqual(recorded.map(call => `${call.role}:${call.provider}`).sort(),
-      ['completeness:openai-codex', 'feasibility:openai-codex', 'scope-alignment:claude']);
+      ['completeness:openai-codex', 'feasibility:openai-codex', 'scope-alignment:gemini']);
     for (const call of recorded) {
       assert.deepEqual(call.input, { planPath: 'plan with spaces.md', planText, userRequest: 'Add the feature with a regression test.', iteration: 2 });
       assert.equal(call.messages, 1);
@@ -255,8 +256,8 @@ test('Pi loads Telar commands, uses sign-ins and Claude Code only, and never sta
     writeFileSync(join(project, 'README.md'), '# Fixture project conventions\n');
     const roles = join(project, '.tl-telar', 'pi-roles.json');
     writeFileSync(roles, JSON.stringify({ architect: 'google/gemini-2.5-pro' }));
-    assert.match((await prompt('/telar-orchestrate Create A.')).notifications.at(-1).message, /nothing was sent/, 'a profile alone does not start a key-based model');
-    writeFileSync(roles, JSON.stringify({ architect: 'claude/opus', reviewer: 'claude/opus' }));
+    assert.match((await prompt('/telar-orchestrate Create A.')).notifications.at(-1).message, /not available/, 'a profile alone does not start a key-based model');
+    writeFileSync(roles, JSON.stringify({ architect: 'gemini/carbon', reviewer: 'gemini/carbon' }));
     mkdirSync(join(project, 'tests'));
     writeFileSync(join(project, 'tests', 'fixture.test.js'), "require('node:test')('work unit A exists', () => require('node:assert/strict').match(require('node:fs').readFileSync('a.txt','utf8'), /WU-001/));\n");
     const fixtures = [{ id: 'fixture-a', requirementId: 'a', method: 'command', environment: 'fixture', runnerId: 'node-test', expected: 'A exists', files: ['tests/fixture.test.js'] }];
@@ -300,19 +301,21 @@ test('Pi loads Telar commands, uses sign-ins and Claude Code only, and never sta
     const phases = readFileSync(stages, 'utf8').trim().split('\n').map(line => JSON.parse(line));
     assert.equal(phases.filter(entry => entry.stage === 'design').length, 6);
     assert.equal(phases.find(entry => entry.stage === 'draft').hasDiscovery, true);
-    assert.equal(phases.find(entry => entry.stage === 'draft').provider, 'claude');
+    assert.equal(phases.find(entry => entry.stage === 'draft').provider, 'gemini');
     assert.ok(phases.filter(entry => entry.stage === 'implement').every(entry => entry.provider === 'openai-codex'));
     assert.deepEqual(phases.filter(entry => entry.stage === 'implement').map(entry => [entry.id, entry.dependencies]),
       [['WU-001', {}], ['WU-002', { 'a.txt': 'WU-001\n' }]]);
     assert.deepEqual(phases.filter(entry => entry.stage === 'review').map(entry => [entry.id, entry.provider]),
-      [['WU-001', 'claude'], ['WU-002', 'claude']]);
-    assert.deepEqual(phases.filter(entry => entry.stage === 'final').map(entry => entry.provider).sort(), ['claude', 'openai-codex']);
+      [['WU-001', 'gemini'], ['WU-002', 'gemini']]);
+    assert.deepEqual(phases.filter(entry => entry.stage === 'final').map(entry => entry.provider).sort(), ['gemini', 'openai-codex']);
     if (browserFixture) assert.deepEqual(phases.filter(entry => entry.stage === 'browser').map(entry => [entry.provider, entry.observedSaved]),
-      Array.from({ length: 3 }, () => [['claude', false], ['claude', true]]).flat());
-    // GEMINI_API_KEY is set for all of this: no command used Google, and Claude Code never got the key.
-    assert.ok(![...recorded, ...phases].some(entry => entry.provider === 'google'));
+      Array.from({ length: 3 }, () => [['gemini', false], ['gemini', true]]).flat());
+    // GEMINI_API_KEY is set for all of this: no command used Google or any real provider CLI.
+    assert.ok(![...recorded, ...phases].some(entry => ['google', 'claude'].includes(entry.provider)));
     assert.deepEqual(sent.map(({ url }) => url), ['/local/chat/completions']);
-    assert.ok(!readFileSync(claudeEnv, 'utf8').includes('GEMINI_API_KEY'));
+    assert.ok(!existsSync(forbidden), 'no real provider CLI path was reached');
+    assert.equal(saved.version, 2);
+    assert.ok(saved.run.writers['WU-001'][0].startsWith('openai-codex/'));
   } finally {
     child.kill('SIGKILL');
     try { await closed; } finally { browserFixture?.close(); local.close(); rmSync(temp, { recursive: true, force: true, maxRetries: 10 }); } // a killed Pi's children may still write here
