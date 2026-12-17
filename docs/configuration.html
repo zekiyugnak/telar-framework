@@ -35,7 +35,7 @@
   </div>
 
   <div class="prose">
-    <div class="callout"><strong>Where these live.</strong> <code>.tl-telar-thresholds.json</code> sits at the project root and is committed. <code>.tl-telar/external-tools.yaml</code> lives under the git-ignored <code>.tl-telar/</code> state directory. Missing files fall back to safe defaults — nothing hard-fails on absence.</div>
+    <div class="callout"><strong>Where these live.</strong> <code>.tl-telar-thresholds.json</code> sits at the project root and is committed. <code>.tl-telar/external-tools.yaml</code> is created in <code>.tl-telar/</code>, but setup does not add it to <code>.gitignore</code>; add it yourself when it holds a budget or prices. Missing files fall back to safe defaults — nothing hard-fails on absence.</div>
 
     <div class="callout"><strong>Session model &amp; cost.</strong> <code>/tl-telar:orchestrate</code> is a conductor that runs in your main session. Spawned agents carry their own model tier (frontmatter <code>model:</code>) and reviewers are pinned to Opus, but the orchestrator's own turns use whatever model <code>/model</code> is set to — agent frontmatter cannot override the session model. Running a long orchestrate on the most expensive model is where most of the cost comes from. Recommendation: run <code>orchestrate</code> on <strong>Sonnet or Opus</strong>, not the top-tier model.</div>
 
@@ -115,23 +115,37 @@
       </tbody>
     </table>
 
+    <h2 id="model-providers">Model providers: <code>~/.telar/models.json</code> and <code>.tl-telar/models.json</code></h2>
+    <p>Claude is the fixed base of Telar and has no settings. Codex, Gemini and Kimi are off until you turn them on, and your code goes to none of them until you allow it for that project. Telar passes no API key to any provider; sign in with the provider's own subscription login (<code>codex login</code>, <code>agy</code>).</p>
+    <table class="t">
+      <thead><tr><th>File</th><th>Holds</th></tr></thead>
+      <tbody>
+        <tr><td><code>~/.telar/models.json</code> (yours)</td><td><code>providers.&lt;name&gt;.enabled</code>, <code>paidTiers</code>, <code>reservePercent</code> (default 80), <code>program</code>, and <code>roles</code>. Only this file can turn a provider on.</td></tr>
+        <tr><td><code>&lt;project&gt;/.tl-telar/models.json</code></td><td><code>allow</code> (<code>read</code> for review and plan critique, <code>write</code> for code writing), <code>allowFreePlan</code>, optional <code>roles</code>. Git must ignore it, or it counts for nothing.</td></tr>
+      </tbody>
+    </table>
+    <pre><code>// ~/.telar/models.json
+{ "providers": { "codex": { "enabled": true } } }
+// &lt;project&gt;/.tl-telar/models.json
+{ "allow": { "codex": ["read"] } }</code></pre>
+    <p>Check the result with <code>node scripts/tl-telar-models.js check</code>. Plans, quota, <code>reservePercent: 100</code> and the limits (Sol can read files outside the project; not tried live: Sol writing, <code>claude -p</code> from Codex or Pi, paid Gemini, Gemini web reads) are in <a href="https://github.com/zekiyugnak/telar-framework/blob/main/docs/configuration.md">docs/configuration.md</a>.</p>
+
     <h2 id="external-tools"><code>.tl-telar/external-tools.yaml</code></h2>
-    <p>External AI adapters (Codex/GPT-5.6-sol, Gemini, <strong>Kimi K3</strong> via a native <code>kimi</code> CLI or a generic Anthropic-compatible <code>compat</code> adapter), the <strong>config-driven model roster</strong> (<code>routing.roles</code> + <code>models_registry</code>), cross-model review, budget, and opt-in Claude Code native features. Git-ignored; created only by <code>/tl-telar:setup-orchestration</code>. Adapters are <strong>disabled by default</strong>. Onboarding a new model is a YAML edit — no code change; resolve any role with <code>tl-telar-external-tools.sh resolve-role &lt;role&gt;</code>.</p>
+    <p>External AI adapters (Codex, Gemini, <strong>Kimi K3</strong> via a native <code>kimi</code> CLI, <code>claude</code> on a non-Claude host, or a generic Anthropic-compatible <code>compat</code> adapter), the <strong>config-driven model roster</strong> (<code>routing.roles</code> + <code>models_registry</code>), cross-model review, budget, and opt-in Claude Code native features. Created from a template by <code>/tl-telar:setup-orchestration</code>, which does <em>not</em> add it to <code>.gitignore</code>. <code>enabled: true</code> here opens nothing alone: the provider must also be on in <code>~/.telar/models.json</code> and allowed in the project's <code>.tl-telar/models.json</code>. Adapters are <strong>disabled by default</strong>. Onboarding a new model is a YAML edit — no code change; resolve any role with <code>tl-telar-external-tools.sh resolve-role &lt;role&gt;</code>.</p>
     <div class="callout"><strong>Codex plugin vs Codex adapter.</strong> Installing <code>tl-telar@telar</code> with <code>codex plugin marketplace add zekiyugnak/telar-framework --ref develop</code> loads Telar into Codex. Enabling <code>adapters.codex</code> here is different: it lets Telar delegate selected orchestration work to the Codex CLI, and remains opt-in.</div>
 
     <h3>adapters</h3>
     <table class="t">
       <thead><tr><th>Key</th><th>Type</th><th>Meaning</th></tr></thead>
       <tbody>
-        <tr><td><code>enabled</code></td><td>bool</td><td>Activate the adapter. The CLI must be installed and <code>auth_env_var</code> set first.</td></tr>
+        <tr><td><code>enabled</code></td><td>bool</td><td>Needed but never enough (see above). <code>false</code> always wins. The CLI must be installed and signed in.</td></tr>
         <tr><td><code>type</code></td><td>string</td><td>Omit for a bespoke <code>&lt;name&gt;.sh</code> adapter (codex/gemini/kimi). <code>"compat"</code> → the generic <code>compat.sh</code> that drives <code>claude</code> against any Anthropic-compatible endpoint.</td></tr>
-        <tr><td><code>model</code></td><td>string</td><td>Blank = adapter's own default (Codex: <code>~/.codex/config.toml</code>). e.g. <code>"gpt-5.6-sol"</code>, <code>"kimi-code/k3"</code>, <code>"pro"</code>.</td></tr>
-        <tr><td><code>reasoning_effort</code></td><td>string (codex)</td><td>gpt-5.6-sol ladder: <code>low｜medium｜high｜xhigh｜max｜ultra</code>. <strong>Sol's default is <code>low</code></strong> — set it explicitly. (gpt-5.6-sol needs codex-cli ≥ 0.144.)</td></tr>
+        <tr><td><code>model</code></td><td>string</td><td>Blank = the model of the role. For Codex and Gemini a versioned name such as <code>"gpt-5.6-sol"</code> only names the family (<code>sol</code>); the newest version the account offers is used. Kimi: <code>"kimi-code/k3"</code>.</td></tr>
+        <tr><td><code>reasoning_effort</code></td><td>string (codex)</td><td>An effort the model has; <code>health</code> reports one it does not (<code>model_unresolved</code>). Blank = the role's effort.</td></tr>
         <tr><td><code>base_url</code> / <code>api_style</code></td><td>string (compat)</td><td>Compat adapter endpoint, e.g. <code>https://api.kimi.com/coding/</code>; only <code>api_style: anthropic</code> is supported.</td></tr>
         <tr><td><code>pricing</code></td><td>obj</td><td><code>{input_per_1m, output_per_1m}</code> USD; model-agnostic per adapter. Omitting it is <strong>fail-closed</strong> (conservative per-task cap recorded, never a silent $0). Set <code>0</code> for a flat-subscription model.</td></tr>
-        <tr><td><code>timeout_seconds</code></td><td>number</td><td>Adapter invocation timeout.</td></tr>
-        <tr><td><code>auth_env_var</code></td><td>string</td><td>Env var the dispatcher reads for auth (e.g. <code>OPENAI_API_KEY</code>, <code>GEMINI_API_KEY</code>, <code>KIMI_API_KEY</code>). Native <code>kimi</code>/Codex use their own CLI login instead.</td></tr>
-        <tr><td><code>sandbox</code></td><td>string</td><td><code>"none"</code> — no sandbox isolation.</td></tr>
+        <tr><td><code>timeout_seconds</code></td><td>number</td><td>Adapter invocation timeout (at most 540 for Codex and Gemini reviews).</td></tr>
+        <tr><td><code>auth_env_var</code></td><td>string (compat)</td><td>Only for <code>type: compat</code>, which is paid by use: the name of the variable that holds the key. It needs <code>paidRouteOptIn</code>, <code>baseUrl</code> and <code>authEnvVar</code> in <code>~/.telar/models.json</code>, equal to <code>base_url</code> and <code>auth_env_var</code> here. Codex, Gemini review, Kimi and Claude use their own login and get no key.</td></tr>
       </tbody>
     </table>
 

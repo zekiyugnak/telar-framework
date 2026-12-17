@@ -73,7 +73,7 @@ Idempotent checks that ensure the orchestrator can run on a fresh project:
    }
    ```
    Announce to user: `"Created safe-default .tl-telar-thresholds.json. Run /tl-telar:setup-orchestration in a future session (sub-spec 4 deliverable) for framework-aware defaults."`
-3. **`.gitignore` per-line reconcile.** Ensure every required §2.7a ignore line is present. Do NOT skip on marker-only presence — older consumers may have the marker but be missing newer required entries (notably `wu-*-baseline.tsv` and `wu-*-changes.txt`, without which the orchestrator's own scratch files leak into `git ls-files --others` and self-lock Phase 2 scope checks). Algorithm (matches `scripts/orchestration-setup.sh`'s reconcile block):
+3. **`.gitignore` per-line reconcile.** Ensure every required §2.7a ignore line is present. Do NOT skip on marker-only presence — older consumers may have the marker but be missing newer required entries (notably `wu-*-base.txt`, `wu-*-baseline.tsv` and `wu-*-changes.txt`, without which the orchestrator's own scratch files leak into `git ls-files --others` and self-lock Phase 2 scope checks). Algorithm (matches `scripts/orchestration-setup.sh`'s reconcile block):
 
    ```bash
    GITIGNORE=".gitignore"
@@ -84,6 +84,7 @@ Idempotent checks that ensure the orchestrator can run on a fresh project:
      ".tl-telar/context/project-context.md"
      ".tl-telar/context/evidence/"
      ".tl-telar/context/external-tools-budget.jsonl"
+     ".tl-telar/context/wu-*-base.txt"
      ".tl-telar/context/wu-*-baseline.tsv"
      ".tl-telar/context/wu-*-changes.txt"
      ".tl-telar/temp/"
@@ -92,9 +93,11 @@ Idempotent checks that ensure the orchestrator can run on a fresh project:
    touch "$GITIGNORE"
    grep -qF "$MARKER" "$GITIGNORE" || printf '\n%s (working files, not durable)\n' "$MARKER" >> "$GITIGNORE"
    for line in "${REQUIRED_IGNORES[@]}"; do
-     grep -qxF "$line" "$GITIGNORE" || echo "$line" >> "$GITIGNORE"
+     grep -qxF "$line" "$GITIGNORE" || { echo "$line" >> "$GITIGNORE"; echo "added to .gitignore: $line"; }
    done
    ```
+
+   Show the `added to .gitignore:` lines to the user: the project was set up with an older version, and `.gitignore` is now a changed file that the user commits.
 
    The orchestrator's boot probe and `/tl-telar:setup-orchestration` use the same reconcile logic so calling `/orchestrate` first (without explicit setup) still produces a complete `.gitignore`.
 
@@ -110,26 +113,26 @@ The user invoked `/tl-telar:orchestrate <text>`. Save the verbatim `<text>` as `
 
 **Procedure:**
 
-1. Read `cross_model_review` (enabled, on_unavailable, matrix), `adapters.*` (enabled, model, auth_env_var), and `budget` from `.tl-telar/external-tools.yaml`.
+1. Read `cross_model_review` (enabled, on_unavailable, matrix), `adapters.*` (enabled, model), and `budget` from `.tl-telar/external-tools.yaml`.
 2. Validate matrix invariants (developer-cannot-be-reviewer; a model distinct from BOTH the developer and Claude exists to serve as Review 2). Misconfig → STOP with the exact fix.
-3. For each enabled external reviewer model (codex/gemini): run `bash "$PLUGIN_ROOT/scripts/tl-telar-external-tools.sh" health` (checks CLI present + auth + reachability). Note budget caps.
+3. Run `bash "$PLUGIN_ROOT/scripts/tl-telar-external-tools.sh" health` once. It checks every enabled tool: the owner's settings (`~/.telar/models.json`, `<project>/.tl-telar/models.json`), sign-in, plan and quota. No project content is sent. A tool that is not ready has `reason` and `fix`; show both, and show `warnings`. `enabled: true` in the YAML alone never opens a tool. Do not write the missing settings yourself, and do not suggest an API key or a paid opt-in as the fix: subscriptions are the normal way, and nothing falls back to a paid API. An entry with `paid: true` is paid by use: do not count it as a ready second reviewer, and ask the owner before any dispatch to it.
 4. Print an **informative readiness report**, e.g.:
 
    ```
    External-model review preflight
    ─ Cross-model review: ENABLED (required; on_unavailable=block)
    ─ Routing: Claude implements → Codex reviews second (gemini: disabled)
-   ─ Codex: ✓ healthy — gpt-5.3-codex, auth OK, budget $1.00/task / $10.00/session
+   ─ Codex: ✓ ready — <model from health>, ChatGPT plan <plan>, subscription ($0)
    ✓ Review prerequisites ready → starting.
    ```
 
-5. **If any required second-review model is NOT ready** (CLI missing / auth fail / over-budget / no distinct model):
+5. **If any required second-review model is NOT ready** (settings missing / CLI missing / auth fail / quota used up / over-budget / no distinct model):
    - With `on_unavailable: block` (default): **STOP — do not start the run.** Inform precisely + how to fix:
 
      ```
-     ✗ Cross-model review is ENABLED but Codex is not ready: <reason, e.g. "codex login not authenticated">.
+     ✗ Cross-model review is ENABLED but Codex is not ready: <`reason` from health>.
      Fix one of:
-       • make it ready — <actionable, e.g. run `codex login`, then /tl-telar:external-tools-health to recheck>
+       • make it ready — <`fix` from health, then /tl-telar:external-tools-health to recheck>
        • set cross_model_review.on_unavailable: warn_and_proceed   (run with Review-1-only, logged)
        • set cross_model_review.enabled: false                     (disable the second review)
      The run will NOT start until the second review is ready or you explicitly downgrade.
@@ -248,7 +251,11 @@ Loop until every WU is COMPLETE:
      Warning kinds: shared file with no dep ordering; a WU whose `file_scope` is
      missing/empty/unreadable (write `file_scope: []` only if deliberately empty);
      a `deps`/`file_scope` value, list line, or spelling the scheduler could not read
-     (so that WU would otherwise run without it) — fix the plan text, do not proceed.
+     (so that WU would otherwise run without it); a heading that names a WU but is not
+     `### WU-xxx: title` (that WU was NOT read and would never run); a WU with no `deps`
+     field whose text names another WU as a prerequisite (write the `deps` the warning
+     shows, or reword the line; the same warning appears when an existing `deps` field
+     misses a dependency that the text states) — fix the plan text, do not proceed.
      (Under `--isolate` the scheduler suppresses the shared-file warning by design;
      overlaps are handled by merge-back in step 4, not flagged here.)
    - If `ready` is empty AND `running` is empty AND not all WUs are COMPLETE, STOP and

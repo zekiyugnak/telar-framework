@@ -1,8 +1,8 @@
 'use strict';
 /**
- * Decides what an external reviewer may see: the owner's project settings, the secret checks, and
- * the review package (intent, patch, files). When something is doubtful it is not sent, and the
- * package says what was left out. Used by tl-telar-model-review.js and tl-telar-review-select.js.
+ * Decides what an external reviewer may see: the secret checks and the review package (intent, patch,
+ * files). When something is doubtful it is not sent, and the package says what was left out. Also
+ * holds the git helpers that tl-telar-models.js and tl-telar-model-run.js share.
  */
 
 const { spawnSync } = require('node:child_process');
@@ -11,7 +11,6 @@ const path = require('node:path');
 const { ReviewError } = require('./providers/stdio-rpc');
 
 const GIT_TIMEOUT_MS = 30_000;
-const SETTINGS = '.tl-telar/models.json';
 
 const inputError = (message) => new ReviewError('input_error', message);
 // File systems that ignore case also open some other Unicode spellings of a name.
@@ -46,14 +45,6 @@ function requireLocal(root, name) {
   // Also another spelling of the same file, and a submodule or link in place of a parent directory.
   const provides = (tracked) => `${fold(name)}/`.startsWith(`${fold(tracked)}/`);
   if (git(root, ['ls-files', '-z']).split('\0').filter(Boolean).some(provides)) throw inputError(`${name} is tracked by git`);
-}
-
-/** The owner's settings for this project. A file that the repository itself could provide counts as absent. */
-function readProjectSettings(root) {
-  try {
-    requireLocal(root, SETTINGS);
-    return JSON.parse(readRegular(root, SETTINGS).toString('utf8')) || {};
-  } catch { return {}; }
 }
 
 // --- Paths and file content ------------------------------------------------------------------------
@@ -244,6 +235,6 @@ function writePackage(dir, { intent, patch, files }) {
 }
 
 module.exports = {
-  inputError, gitRoot, resolveBase, requireLocal, readProjectSettings, checkPath, readRequiredText, decodeText,
+  inputError, git, gitRoot, resolveBase, requireLocal, checkPath, readRegular, readRequiredText, decodeText,
   checkSecretName, checkSecretText, findSecretText, collectPackage, writePackage,
 };

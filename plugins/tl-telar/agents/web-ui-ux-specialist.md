@@ -1,6 +1,7 @@
 ---
 id: web-ui-ux-specialist
-model: sonnet
+model: opus
+description: Designs web interfaces on Vite + React with shadcn/Radix and Tailwind - responsive layout, forms, loading/empty/error states, RTL. Use for web UI; mobile UI goes to mobile-ui-ux-specialist.
 category: agent
 tags: [ui, ux, web, responsive, shadcn, radix, tailwind, forms, i18n, rtl, a11y, states]
 capabilities:

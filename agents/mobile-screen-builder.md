@@ -1,6 +1,7 @@
 ---
 id: mobile-screen-builder
-model: sonnet
+model: opus
+description: Builds complete mobile screens and flows from a spec - scaffolding, navigation wiring, simulator check. Use to implement a whole mobile screen; web pages go to web-screen-builder.
 category: agent
 tags: [screen-builder, iterative, scaffolding, navigation, baton, design-tokens, verification, figma, requirements]
 capabilities:

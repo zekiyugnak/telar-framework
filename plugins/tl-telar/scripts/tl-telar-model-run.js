@@ -1,0 +1,411 @@
+'use strict';
+/**
+ * The only way from Telar to an external model. Runs one job: picks the model from the settings, then
+ * preflight, plan, quota, thread lock, work directory, run record and shutdown. What the job is for
+ * (its request, its package, its prompt) comes from the caller.
+ *
+ *   runJob(job, { command, timing }) -> result        never throws for a failed job
+ *
+ * job
+ *   kind                  'review', ... Names the run; a run can only be resumed by the same kind.
+ *   roles                 roles of the catalog this job may have, the default first. The role decides the
+ *                         models, the Claude fallback and the permission it needs (none, read, write).
+ *   cwd, timeout          repository and seconds for everything together
+ *   resume                id of an earlier run; its stored role, model and request are used again
+ *   role, family, effort, model, writer   the call's own choice, all optional. `writer` is the family or
+ *                         provider that wrote the work; its provider is not used.
+ *   turn                  passed to the adapter for every turn, e.g. { schema }
+ *   emptyResult           result fields and their values when there is no answer
+ *   newRequest(root)      the job's own JSON data; stored, so that a resumed run repeats it
+ *   checkRequest(request) checks new and stored requests (a record is a local file that anyone can edit)
+ *   useReserve(request)   true when the job may use the part of the quota above reservePercent
+ *   prepare({ root, request, record, packageInPrompt }) -> work   what may be sent; needs `sentFiles`
+ *   fill(dir, work)       writes the work directory, unless the adapter wants everything in the prompt.
+ *                         May return a directory inside it where the provider should start.
+ *   converse({ ask, askFor, opening, previous, request, work, packageInPrompt, workDir }) -> result fields
+ *                         ask(prompt) is one turn. askFor(prompt, parse) adds one correction turn when
+ *                         parse throws. opening: 'first', 'resumed', or 'new_thread' when the old
+ *                         thread is gone. The work directory is removed afterwards.
+ *   secretAdvice          optional text after a secret_blocked error
+ *   fallbackWarnings(request)   optional; warnings when Claude has to take over
+ *
+ * command   the provider program with leading arguments, or (provider, models) => that. Required on
+ *           purpose, so that no caller starts a real provider by accident; see installedProgram.
+ *
+ * result
+ *   status 'ok' or 'error' with errorClass and error, runId, the job's own fields, model, plan, quota,
+ *   tokens and more. Every model that was started has its own run record.
+ *   skipped    [{ family, errorClass, error }]: models that came first and did not deliver
+ *   fallback   only without a result: { family, effort, reason }, the Claude model that the caller should
+ *              start instead (family null: the role is left out). Absent for a wrong command
+ *              (input_error) and an interrupted run.
+ *   threadFallback   'new_thread' when a resumed thread was gone and a new one was used
+ *   warnings   settings that had no effect, and what the job adds
+ *
+ * Adapter: scripts/providers/<adapter>.js, named by the catalog only, exports a class with
+ *   static minTimeoutSec, packageInPrompt, defaultProgram()
+ *   constructor({ command, cwd, deadline, timing })
+ *   activity   { commands: [{ text, cwd }], toolCalls, declinedRequests, reported, reroutedTo, tokens, plan }
+ *   preflight() -> { route, quota: { allowed, windows }, models: [{ name, hidden, efforts }] }; sends no
+ *              content. `route` is 'subscription' only after the adapter has proved it; anything else stops.
+ *   resume(threadId, turn), run(prompt, turn) -> text, quota(ms), close()
+ *              turn: { ...job.turn, model, effort, onThread(threadId) }
+ */
+
+const { randomBytes } = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { inputError, gitRoot, requireLocal, checkSecretText } = require('./tl-telar-review-package');
+const { loadModels, resolveRole, planProblem, providerOf, externalFamilies } = require('./tl-telar-models');
+const { ReviewError } = require('./providers/stdio-rpc');
+const catalog = require('../resources/models/catalog.json');
+
+const RUNS_DIR = '.tl-telar/runs';
+const TIMING = { requestMs: 60_000, interruptMs: 20_000, graceMs: 8_000, quotaMs: 10_000 };
+const PROBE_MS = 120_000;
+const PRECONDITIONS = ['input_error', 'not_enabled', 'not_permitted', 'same_family', 'secret_blocked', 'data_policy_blocked', 'auth', 'paid_route_blocked',
+  'quota', 'model_unresolved'];
+// After these no other external model is tried: the command is wrong, a secret must stay here, or money is at stake.
+const NO_NEXT_MODEL = ['input_error', 'secret_blocked', 'paid_route_blocked'];
+
+/**
+ * Detection, not protection: the read-only sandbox does not stop reads outside the package, and a
+ * command can hide what it reads. Flags an absolute path outside `dir`, `..`, `~` or $HOME.
+ */
+function findOutsideReads(commands, dir) {
+  const inside = (file) => file === dir || file.startsWith(`${dir}/`) || file === '/dev/null';
+  return commands.some((command) => {
+    const text = command.replace(/^\S*\/(?:ba|z|da)?sh -l?c /, '');
+    const absolute = [...text.matchAll(/(?:^|[\s'"=(<>|;&:,])(\/[^\s'"|;&)<>]*)/g)].map((match) => match[1]);
+    return absolute.some((file) => !inside(file)) || /(^|[\s'"=/])\.\.($|[\s'"/])|(^|[\s'"=:])~|\$\{?(CODEX_)?HOME\b/.test(text);
+  });
+}
+
+// --- Provider, model and quota -----------------------------------------------------------------------
+
+function loadAdapter(provider) {
+  const { base, adapter } = catalog.providers[provider];
+  if (base || !/^[a-z0-9-]+$/.test(adapter ?? '')) throw new ReviewError('unavailable', `${provider} has no adapter`);
+  return require(`./providers/${adapter}.js`);
+}
+
+/** The real provider program: the user's setting, or the adapter's default. */
+const installedProgram = (provider, models) => [models.providers[provider].program ?? loadAdapter(provider).defaultProgram()];
+
+/** An exact model name, or the numerically highest visible version of the family. */
+function resolveModel(models, { family, model, effort }) {
+  const version = ({ name }) => name.match(family.pattern)[1].split('.').map(Number);
+  const newer = (a, b) => {
+    const [x, y] = [version(a), version(b)];
+    for (let i = 0; i < Math.max(x.length, y.length); i += 1) if ((x[i] || 0) !== (y[i] || 0)) return (y[i] || 0) - (x[i] || 0);
+    return 0;
+  };
+  const candidates = models.filter((entry) => (model ? entry.name === model : !entry.hidden && new RegExp(family.pattern).test(entry.name)));
+  const [found] = model ? candidates : candidates.sort(newer);
+  if (!found) throw new ReviewError('model_unresolved', `no available model matches ${model || family.name}`);
+  if (!found.efforts.includes(effort)) throw new ReviewError('model_unresolved', `${found.name} does not support effort ${effort}`);
+  return found.name;
+}
+
+/** "unknown" when no percentage could be read, so that a missing number never looks like a passed check. */
+function describeQuota({ allowed, windows }) {
+  const checked = windows.map((window) => ({ ...window, usedPercent: Number.isFinite(window.usedPercent) ? window.usedPercent : 'unknown' }));
+  return allowed === false || checked.some((window) => window.usedPercent !== 'unknown') ? { allowed, windows: checked } : 'unknown';
+}
+
+function checkQuota(quota, { reservePercent }, useReserve) {
+  if (quota === 'unknown') return;
+  const used = Math.max(0, ...quota.windows.map((window) => window.usedPercent).filter(Number.isFinite));
+  if (quota.allowed === false || used >= 100) throw new ReviewError('quota', 'the subscription quota is used up');
+  if (used >= reservePercent && !useReserve) throw new ReviewError('quota', `${used}% of the quota is used; from ${reservePercent}% on it is kept for risky work`);
+}
+
+function checkPlan(models, provider, plan) {
+  const problem = planProblem(models, provider, plan);
+  if (problem) throw new ReviewError(problem.errorClass, problem.message);
+}
+
+/** An adapter that does not say how it is paid counts as paid by use. */
+async function openProvider(adapter, provider) {
+  const { route, quota, models } = await adapter.preflight();
+  if (route !== 'subscription') throw new ReviewError('paid_route_blocked', `the ${provider} adapter did not prove that a subscription pays for this`);
+  return { quota: describeQuota(quota), available: models };
+}
+
+/** Ends the active provider when this process is told to stop. */
+function watchSignals() {
+  const watch = { adapter: null, interruptedBy: undefined };
+  const onSignal = (signal) => { watch.interruptedBy ??= signal; watch.adapter?.close(); };
+  const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+  signals.forEach((signal) => process.on(signal, onSignal));
+  watch.stop = () => signals.forEach((signal) => process.off(signal, onSignal));
+  return watch;
+}
+
+// --- Run records, locks and work directories ---------------------------------------------------------
+
+function loadRun(root, job) {
+  if (!/^[\w-]+$/.test(job.resume)) throw inputError('invalid run id');
+  try {
+    const previous = JSON.parse(fs.readFileSync(path.join(root, RUNS_DIR, `${job.resume}.json`), 'utf8'));
+    if ((previous.kind ?? 'review') !== job.kind) throw inputError(`run ${job.resume} is not a ${job.kind} run`);
+    if (!/^[\w-]+$/.test(previous.threadId || '')) throw inputError(`run ${job.resume} has no thread to resume`);
+    return { ...previous, request: job.checkRequest(previous.request) };
+  } catch (error) { throw error instanceof ReviewError ? error : inputError(`there is no readable record of run ${job.resume}`); }
+}
+
+/** One run per thread. Returns the lock file. A lock without a running process was left by a killed run. */
+function lockThread(root, threadId) {
+  const file = path.join(root, RUNS_DIR, `${threadId.replace(/[^\w-]/g, '_')}.lock`);
+  const isRunning = (pid) => {
+    if (!Number.isInteger(pid) || pid <= 0) return false; // 0 and negative numbers would address process groups
+    try { return process.kill(pid, 0); } catch (error) { return error.code === 'EPERM'; }
+  };
+  const create = () => { try { fs.writeFileSync(file, String(process.pid), { flag: 'wx' }); return true; } catch { return false; } };
+  if (create()) return file;
+  if (!isRunning(Number(fs.readFileSync(file, 'utf8')))) {
+    fs.rmSync(file, { force: true });
+    if (create()) return file;
+  }
+  throw inputError(`the thread is in use by another run (${file})`);
+}
+
+/**
+ * A new private directory outside the repository. A resumed thread gets its old path back when that
+ * path is free. An existing directory is never touched: the recorded path proves nothing about it.
+ */
+function openWorkDir(prefix, previous) {
+  const parent = fs.realpathSync(os.tmpdir());
+  const name = previous ? path.basename(previous) : '';
+  if (previous && path.dirname(previous) === parent && name.startsWith(prefix) && /^\w{6}$/.test(name.slice(prefix.length))) {
+    try { fs.mkdirSync(previous, { mode: 0o700 }); return previous; } catch { /* taken */ }
+  }
+  return fs.mkdtempSync(path.join(parent, prefix));
+}
+
+const newRecord = (job) => ({
+  status: 'running', runId: null, kind: job.kind, ...job.emptyResult, sentFiles: [],
+  model: null, plan: null, tokens: null, quota: null, resumed: false, outsideRead: false, toolCalls: [], skipped: [], warnings: [], wallSec: 0,
+  startedAt: new Date().toISOString(), commands: [], declinedRequests: [],
+});
+
+// --- One model ---------------------------------------------------------------------------------------
+
+/** Preflight, then the job's own conversation in a new or resumed thread. */
+async function converse(adapter, { job, provider, request, work, workDir, previous, models, record, onThread }) {
+  const { quota, available } = await openProvider(adapter, provider);
+  record.quota = { before: quota, after: null };
+  checkPlan(models, provider, adapter.activity.plan);
+  checkQuota(quota, models.providers[provider], job.useReserve(request));
+  const family = { ...catalog.families[request.family], name: request.family };
+  const model = resolveModel(available, { family, model: previous?.model?.resolved || request.model, effort: request.effort });
+  record.model = { family: request.family, requested: request.model, resolved: model, reported: null, effortSent: request.effort };
+  const turn = { ...job.turn, model, effort: request.effort, onThread };
+
+  let opening = 'first';
+  if (previous) {
+    // Without an earlier result there is nothing to compare with, whether or not the thread opens.
+    const hasResult = previous.status === 'ok';
+    try {
+      await adapter.resume(previous.threadId, turn);
+      record.resumed = true;
+      if (hasResult) opening = 'resumed';
+    } catch (error) {
+      // Only a refusal of this thread justifies a new one, not a limit, a sign-in problem or a lost connection.
+      if (!error.fromServer || ['quota', 'auth', 'paid_route_blocked'].includes(error.errorClass)) throw error;
+      record.threadFallback = 'new_thread';
+      if (hasResult) opening = 'new_thread';
+    }
+  }
+
+  // The only way to the model: the plan of the session in use and the whole text are checked every time.
+  const ask = async (prompt) => {
+    checkPlan(models, provider, adapter.activity.plan);
+    checkSecretText(prompt, 'the prompt');
+    record.sentFiles = work.sentFiles;
+    return adapter.run(prompt, turn);
+  };
+  const askFor = async (prompt, parse) => {
+    const answer = await ask(prompt);
+    try { return parse(answer); }
+    catch (error) {
+      return parse(await ask(`${error.message}. Return your answer again as one JSON object that matches this schema, and nothing else:\n${JSON.stringify(job.turn.schema)}`));
+    }
+  };
+  return job.converse({ ask, askFor, opening, previous, request, work, packageInPrompt: adapter.constructor.packageInPrompt, workDir });
+}
+
+/** One run with one model and its record. With a `problem` nothing is started; the record says why. */
+async function attempt({ job, root, role, models, previous, command, limits, deadline, watch }, { provider, request, problem }) {
+  const started = Date.now();
+  const record = newRecord(job);
+  const locks = new Map();
+  let save = () => {};
+  let adapter;
+  let workDir;
+  try {
+    const runId = `${record.startedAt.replace(/\D/g, '').slice(0, 14)}-${randomBytes(4).toString('hex')}`;
+    const recordName = `${RUNS_DIR}/${runId}.json`;
+    let recordsAreLocal = true;
+    try { requireLocal(root, recordName); } catch { recordsAreLocal = false; }
+    Object.assign(record, { role, warnings: [...models.warnings] });
+    if (recordsAreLocal) {
+      Object.assign(record, { runId, resumeOf: job.resume, request });
+      fs.mkdirSync(path.join(root, RUNS_DIR), { recursive: true });
+      save = () => fs.writeFileSync(path.join(root, recordName), `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
+    }
+    if (problem) throw new ReviewError(problem.errorClass, problem.message);
+    if (!recordsAreLocal) throw inputError('.tl-telar/ must be ignored by git, because run records are stored there');
+
+    const Adapter = loadAdapter(provider);
+    const { packageInPrompt } = Adapter;
+    const work = await job.prepare({ root, request, record, packageInPrompt });
+    const onThread = (threadId) => {
+      record.threadId = threadId;
+      if (!locks.has(threadId)) locks.set(threadId, lockThread(root, threadId));
+      save();
+    };
+    if (previous) onThread(previous.threadId);
+    workDir = openWorkDir(`telar-${job.kind}-`, previous?.workDir);
+    record.workDir = workDir;
+    const cwd = (!packageInPrompt && await job.fill(workDir, work)) || workDir;
+    save();
+
+    const program = typeof command === 'function' ? command(provider, models) : command;
+    adapter = new Adapter({ command: program, cwd, deadline, timing: limits });
+    watch.adapter = adapter;
+    if (watch.interruptedBy) throw new ReviewError('turn_failed', 'interrupted');
+    Object.assign(record, await converse(adapter, { job, provider, request, work, workDir, previous, models, record, onThread }));
+    record.status = 'ok';
+  } catch (error) {
+    const known = error instanceof ReviewError ? error : new ReviewError('turn_failed', `internal error: ${error.message}`);
+    const advice = known.errorClass === 'secret_blocked' && job.secretAdvice ? `. ${job.secretAdvice}` : '';
+    Object.assign(record, { status: 'error', errorClass: known.errorClass, error: watch.interruptedBy ? `interrupted by ${watch.interruptedBy}` : known.message + advice });
+  }
+
+  try {
+    if (adapter) {
+      const { commands, toolCalls, declinedRequests, tokens, plan, reported, reroutedTo } = adapter.activity;
+      Object.assign(record, { commands: commands.map(({ text }) => text), toolCalls, declinedRequests, tokens, plan });
+      record.outsideRead = findOutsideReads(commands.flatMap(({ text, cwd }) => (cwd ? [text, `cd ${cwd}`] : [text])), workDir);
+      if (record.model) Object.assign(record.model, { reported }, reroutedTo && { reroutedTo });
+      if (record.quota && !watch.interruptedBy) record.quota.after = await adapter.quota(limits.quotaMs).then(describeQuota, () => null);
+    }
+  } finally {
+    await adapter?.close();
+    watch.adapter = null;
+    if (workDir) fs.rmSync(workDir, { recursive: true, force: true });
+    record.wallSec = Math.round((Date.now() - started) / 100) / 10;
+    save();
+    for (const file of locks.values()) fs.rmSync(file, { force: true });
+  }
+  return { record, save };
+}
+
+// --- One job -----------------------------------------------------------------------------------------
+
+/** The earlier run, if any, the request, and the models to try in order. Throws for a wrong command. */
+function planRun(job, limits) {
+  const root = gitRoot(job.cwd);
+  const previous = job.resume ? loadRun(root, job) : null;
+  const role = (previous ? previous.role : job.role) ?? job.roles[0];
+  if (!job.roles.includes(role)) throw inputError(`the role must be one of: ${job.roles.join(', ')}`);
+  const { family, effort, model = null, writer, ...own } = previous ? previous.request : { ...job.newRequest(root), ...pick(job, ['family', 'effort', 'model', 'writer']) };
+  if ((previous || family !== undefined) && !externalFamilies().includes(family)) throw inputError(`unknown external model family: ${family}`);
+  if (writer !== undefined && !providerOf(writer)) throw inputError(`unknown writer: ${writer}`);
+
+  const models = loadModels(root);
+  const resolved = resolveRole(models, role, { choice: family && { family, effort }, exclude: writer && providerOf(writer) });
+  let candidates = resolved.candidates.map((candidate) => ({
+    ...candidate, request: { ...own, family: candidate.family, effort: effort ?? candidate.effort, model, writer },
+  }));
+  if (model) candidates = candidates.slice(0, 1); // a full model name belongs to one family
+  for (const candidate of candidates) {
+    const seconds = limits.minTimeoutSec ?? loadAdapter(candidate.provider).minTimeoutSec;
+    if (job.timeout < seconds && candidate === candidates[0]) throw inputError(`--timeout must be at least ${seconds} for ${candidate.family}`);
+    candidate.minTimeoutSec = seconds;
+  }
+  return { root, previous, role, models, candidates, request: { ...own, model, writer }, claude: resolved.claude };
+}
+
+const pick = (object, keys) => Object.fromEntries(keys.filter((key) => object[key] !== undefined && object[key] !== null).map((key) => [key, object[key]]));
+
+/** What the caller gets: the record without the parts that only matter on disk. */
+function toResult({ startedAt, commands, declinedRequests, request, workDir, ...result }) { return result; }
+
+async function runJob(job, { command, timing }) {
+  const deadline = Date.now() + job.timeout * 1000;
+  const limits = { ...TIMING, ...timing };
+  const watch = watchSignals();
+  try {
+    let plan;
+    try { plan = planRun(job, limits); }
+    catch (error) {
+      const { errorClass = 'turn_failed', message } = error;
+      return toResult({ ...newRecord(job), status: 'error', errorClass, error: message });
+    }
+    const context = { ...plan, job, command, limits, deadline, watch };
+    const skipped = [];
+    let last;
+    for (const candidate of plan.candidates) {
+      const late = job.timeout < candidate.minTimeoutSec || (last && Date.now() + candidate.minTimeoutSec * 1000 >= deadline);
+      let problem = candidate.problem ?? (late ? { errorClass: 'timeout', message: `not enough time left for ${candidate.family}` } : undefined);
+      if (!problem) {
+        last = await attempt(context, candidate);
+        if (last.record.status === 'ok') break;
+        problem = { errorClass: last.record.errorClass, message: last.record.error };
+      }
+      skipped.push({ family: candidate.family, errorClass: problem.errorClass, error: problem.message });
+      if (watch.interruptedBy || NO_NEXT_MODEL.includes(problem.errorClass)) break;
+    }
+    if (!last) {
+      const [first] = plan.candidates;
+      const problem = skipped[0] ? { errorClass: skipped[0].errorClass, message: skipped[0].error } : { errorClass: 'not_enabled', message: `the settings name no external model for the role ${plan.role}` };
+      last = await attempt(context, { request: plan.request, ...first, problem });
+    }
+
+    const { record, save } = last;
+    record.skipped = skipped;
+    if (record.status !== 'ok' && record.errorClass !== 'input_error' && !watch.interruptedBy) {
+      const reason = skipped.map(({ family, errorClass }) => `${family}: ${errorClass}`).join(', ') || record.errorClass;
+      record.fallback = { family: plan.claude?.family ?? null, effort: plan.claude?.effort ?? null, reason };
+      if (plan.claude) record.warnings.push(...(job.fallbackWarnings?.(plan.request) ?? []));
+    }
+    save();
+    return toResult(record);
+  } finally { watch.stop(); }
+}
+
+/** What an account offers, without sending content. Used by `tl-telar-models.js check`. */
+async function probeProvider(provider, models, { command, timing }) {
+  const watch = watchSignals();
+  const cwd = openWorkDir('telar-check-');
+  const seen = {};
+  try {
+    const Adapter = loadAdapter(provider);
+    const program = typeof command === 'function' ? command(provider, models) : command;
+    watch.adapter = new Adapter({ command: program, cwd, deadline: Date.now() + PROBE_MS, timing: { ...TIMING, ...timing } });
+    const { quota, available } = await openProvider(watch.adapter, provider).finally(() => { seen.plan = watch.adapter.activity.plan; });
+    const families = externalFamilies().filter((name) => catalog.families[name].provider === provider);
+    const newest = (name) => { try { return resolveModel(available, { family: { ...catalog.families[name], name }, effort: 'high' }); } catch { return null; } };
+    Object.assign(seen, { quota, models: Object.fromEntries(families.map((name) => [name, newest(name)])) });
+    checkPlan(models, provider, seen.plan);
+    checkQuota(quota, models.providers[provider], true);
+  } catch (error) {
+    seen.problem = { errorClass: error.errorClass ?? 'unavailable', message: watch.interruptedBy ? `interrupted by ${watch.interruptedBy}` : error.message };
+  } finally {
+    await watch.adapter?.close();
+    fs.rmSync(cwd, { recursive: true, force: true });
+    watch.stop();
+  }
+  return seen;
+}
+
+/** One JSON value, also when the model put it in a fenced block. */
+function parseJson(text) {
+  try { return JSON.parse(text.trim().replace(/^```(?:json)?\n([\s\S]*)\n```$/, '$1')); }
+  catch { throw new ReviewError('bad_output', 'the answer is not JSON'); }
+}
+
+module.exports = { runJob, probeProvider, installedProgram, parseJson, resolveModel, findOutsideReads, PRECONDITIONS };

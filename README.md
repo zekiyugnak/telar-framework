@@ -1,7 +1,7 @@
 # Telar
 
 > **The agentic engineering framework** — plan, build, review, and ship, with agents.
-> By Zeki Yugnak · v0.20.0 — 51 agents, 135 skills, 24 commands, 6 hooks, 7 rules, 40 scripts
+> By Zeki Yugnak · v0.20.0 — 51 agents, 135 skills, 24 commands, 6 hooks, 7 rules, 48 scripts
 
 Telar is a multi-agent engineering framework for Claude Code, Codex, and Pi that takes a feature from idea to production — orchestrated planning, adversarial review gates, a persistent knowledge base, cross-model verification, and a new OKF domain-knowledge layer. It spans cross-platform apps end to end: **mobile** (**React Native** & **Flutter**) with deep native integration, **web** (**Astro**, **Next.js**/Tailwind/shadcn, **Vite**/TanStack admin panels), **Rust** service layers, and **desktop** — with stack-aware orchestration, reviewers, and rubrics across every domain.
 
@@ -74,6 +74,17 @@ If you already have a user-level Codex skill with the same name, prefer `@tl-tel
 
 Codex plugin installation is separate from the optional `adapters.codex` entry in `.tl-telar/external-tools.yaml`. The plugin loads Telar into Codex; the adapter lets Telar delegate selected orchestration work to the Codex CLI when explicitly enabled.
 
+**Roles and review on Codex (experimental, not yet tried in a live Codex session).** Claude Code is the main host. On Codex the `$telar-flow` skill follows the same flow:
+
+- The scripts only know that Codex is the host when they get `--host codex`; the commands in the `$telar-flow` skill contain it. With it, the select, ask, write and review scripts do not start GPT models a second time through the Codex CLI: GPT works through Codex's own agents, and it never counts as an independent reviewer of code that GPT wrote. Opus reviews that code. Without `--host codex` the scripts behave as they do on Claude Code. The `$orchestrate` workflow does not use this option.
+- Opus runs through `claude -p`, only with a claude.ai subscription login (`claude auth login`). API keys are not passed on. Without a confirmed subscription the review stops and says why.
+- Usage credits can still pay in one case. On an account with credits turned on, Telar starts no Claude turn from 80% of a limit on. The 80% is only this brake, not a reserve. A single large turn that starts below it can pass the limit, and credits then pay for the rest. To rule that out, turn usage credits off. Fable can be billed to credits from the start, so it only runs when the account shows that credits are off.
+- Claude must read the change. A review in which it did not open the patch counts as an error, and refused reads are listed as warnings.
+- Inside Claude Code `--host codex` is refused. An editor terminal with the Claude Code extension counts as inside, so start Codex from another terminal.
+- Claude is the fixed base of Telar. It needs no entry in `~/.telar/models.json` and no permission in the project's `.tl-telar/models.json`, so a review sends the changed files to Claude without asking for one. Every other provider stays off until you turn it on there.
+- The review command needs the network and the Claude login, so Codex has to run it outside its sandbox, which needs your approval.
+- The short flow reminder is a plugin hook. Codex does not run plugin hooks until you have reviewed and trusted them with `/hooks`. Without that, `$telar-flow` still works.
+
 ### Pi
 
 Install from GitHub with Pi 1.8.0 or later:
@@ -89,7 +100,37 @@ For the development channel after Pi support has landed in `develop`:
 pi install git:github.com/zekiyugnak/telar-framework@develop
 ```
 
-Start a new Pi session (or run `/reload`) from your project root and verify with `/telar-status`. Configure native Codex and Gemini in Pi, then run `/telar-orchestrate <request>` or `/telar-review-plan docs/PLAN.md`. Use `/telar-resume` for a paused run. Pi never uses Claude or external model CLI runners. See the [Pi guide](docs/pi.md) for prerequisites and limits, and the [verification contract](docs/workflow-v2-evidence.md) for declared test and browser proof.
+Start a new Pi session (or run `/reload`) from your project root and verify with `/telar-status`. Sign in to Codex in Pi (`/login openai-codex`) and pick a model with `/model`. Install Claude Code and run `claude auth login`, because Claude Opus reviews what GPT or Gemini wrote; without a claude.ai subscription login the review stops and says why. Then run `/telar-review`, `/telar-orchestrate <request>` or `/telar-review-plan docs/PLAN.md`. Use `/telar-resume` for a paused run. Pi support is experimental: it was tested with scripted stand-ins for the models, not with a live Codex sign-in and a live Claude review. See the [Pi guide](docs/pi.md) for prerequisites and limits, and the [verification contract](docs/workflow-v2-evidence.md) for declared test and browser proof.
+
+## Configure model providers
+
+Claude is the fixed base of Telar and needs no setting. Every other provider (Codex, Gemini, Kimi) is off until you turn it on, and your code goes nowhere until you allow it for that project. Two files do this:
+
+| File | Who writes it | What it holds |
+|------|---------------|---------------|
+| `~/.telar/models.json` | you | `enabled`, plan ids that are paid (`paidTiers`), the quota reserve (`reservePercent`), the program path (`program`), and `roles` |
+| `<project>/.tl-telar/models.json` | you, per project; git must ignore it | `allow` (`read` for review and plan critique, `write` for code writing), `allowFreePlan`, optional `roles` |
+
+Minimal example for Codex (review only):
+
+```json
+// ~/.telar/models.json
+{ "providers": { "codex": { "enabled": true } } }
+
+// <project>/.tl-telar/models.json
+{ "allow": { "codex": ["read"] } }
+```
+
+Sign in with `codex login` (a ChatGPT subscription). Telar passes no API key to any provider. Check the result with `node scripts/tl-telar-models.js check`: it shows why a provider is not ready and which Claude model takes over. If a provider cannot be used, the result names a Claude model in `fallback`; nothing falls back to a paid API.
+
+What to know before you turn something on:
+
+- Sol and the other Codex models can read files outside the project, and what they read goes to OpenAI. Codex allow rules (`*.rules`) make writing refuse to start and let a review run commands outside the sandbox, so do not give Codex code from outsiders.
+- A free Gemini plan is treated as a place where the provider may read your code. The project must set `allowFreePlan` to send review code to it. The plan critic needs a paid Gemini plan and never accepts `allowFreePlan`.
+- `reservePercent` keeps the last part of a quota for risky work (default 80). `100` removes that reserve.
+- Not tried live: Sol writing with this code, `claude -p` from Codex or Pi, a paid Gemini plan, and Gemini web reads. Linux was not tried locally.
+
+The details are in [docs/configuration.md](docs/configuration.md).
 
 ## Quick start
 

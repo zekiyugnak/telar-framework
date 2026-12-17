@@ -1,9 +1,36 @@
 'use strict';
 // Scripted stand-in for `codex app-server`. Common scenario keys: see fake-rpc.js. Codex-only keys:
-//   account, quota, config, threadStart   override the default replies
+//   account, quota, config, threadStart   override the default replies; the account has no credits unless rateLimits.credits says so
+//   layers       configuration layers; default: the user layer in $HOME/.codex, so a test can put rules there
+//   lateRules    text of a rules file that appears in $HOME/.codex/rules while a thread is opened
 //   models       pages of [name, hidden, efforts]
-//   turns[]      also: status, retry, reroutedTo, strayTurn (events of another turn), toolItem (an item type)
+//   quotas       one quota per account/rateLimits/read; the last one repeats. `updates`: rate limit updates sent just before that reply
+//   turns[]      also: status, retry, reroutedTo, strayTurn (events of another turn), toolItem (an item type or a whole item),
+//                started (items that only start: no item/completed follows before the turn ends; sent before an approval request, which names item "c"),
+//                limits (rate limit updates sent during the turn),
+//                edits (changes to the working directory, see applyEdit; made as soon as the turn starts)
+const fs = require('node:fs');
+const path = require('node:path');
 const { scenario, serve, answer, persist, isPersisted } = require('./fake-rpc');
+
+/** One of { path, text | base64 | link | remove | mode }. */
+function applyEdit({ path: file, text, base64, link, remove, mode }) {
+  if (remove) return fs.rmSync(file, { recursive: true });
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  if (link !== undefined) return fs.symlinkSync(link, file);
+  if (text !== undefined || base64 !== undefined) fs.writeFileSync(file, text ?? Buffer.from(base64, 'base64'));
+  return mode === undefined ? undefined : fs.chmodSync(file, mode);
+}
+
+/** The policy of a thread as the real server derives it from the sandbox mode and the configuration. */
+function sandboxOf({ sandbox, config = {} }) {
+  if (sandbox !== 'workspace-write') return { type: 'readOnly', networkAccess: false };
+  const setting = (name) => config[`sandbox_workspace_write.${name}`];
+  return {
+    type: 'workspaceWrite', writableRoots: setting('writable_roots') ?? [], networkAccess: setting('network_access') ?? false,
+    excludeTmpdirEnvVar: setting('exclude_tmpdir_env_var') ?? false, excludeSlashTmp: setting('exclude_slash_tmp') ?? false,
+  };
+}
 
 const model = (name, hidden = false, efforts = ['low', 'high']) => ({
   id: name, model: name, displayName: name, description: '', hidden, isDefault: false, defaultReasoningEffort: 'low',
@@ -15,6 +42,8 @@ const USAGE = { inputTokens: 100, cachedInputTokens: 40, outputTokens: 10, reaso
 
 let turn = null;
 let spent = 0;
+
+const sendLimits = (list = []) => list.forEach((rateLimits) => server.send({ method: 'account/rateLimits/updated', params: { rateLimits } })); // names no thread
 
 function startTurn({ threadId }) {
   const script = server.nextTurn();
@@ -43,7 +72,10 @@ function startTurn({ threadId }) {
     notify('turn/completed', { turn: { id: 'stray', items: [], status: 'completed', error: null } });
   };
   if (script.strayTurn) { stray(); setTimeout(stray, 100); } // before and after the reply that names the turn
-  if (script.toolItem) item({ type: script.toolItem, id: 't' });
+  if (script.toolItem) item({ id: 't', ...(typeof script.toolItem === 'string' ? { type: script.toolItem } : script.toolItem) });
+  for (const value of script.started || []) notify('item/started', { startedAtMs: 0, item: { id: 'c', status: 'inProgress', ...value } });
+  for (const edit of script.edits || []) applyEdit(edit);
+  sendLimits(script.limits);
   turn = { script, finish, complete };
   if (script.retry) notify('error', { willRetry: true, error: { message: 'stream dropped', codexErrorInfo: 'serverOverloaded' } });
   // An approval request blocks the turn until the client answers it.
@@ -52,10 +84,17 @@ function startTurn({ threadId }) {
   return { turn: { id: turnId, items: [], status: 'inProgress' } };
 }
 
-const threadReply = (id, params) => ({
-  thread: { id }, model: params.model, modelProvider: 'openai', cwd: params.cwd, approvalPolicy: 'never',
-  approvalsReviewer: 'user', reasoningEffort: 'low', sandbox: { type: 'readOnly', networkAccess: false }, ...scenario.threadStart,
-});
+function threadReply(id, params) {
+  if (scenario.lateRules) {
+    const rules = path.join(process.env.HOME, '.codex/rules');
+    fs.mkdirSync(rules, { recursive: true });
+    fs.writeFileSync(path.join(rules, 'late.rules'), scenario.lateRules);
+  }
+  return {
+    thread: { id }, model: params.model, modelProvider: 'openai', cwd: params.cwd, approvalPolicy: 'never',
+    approvalsReviewer: 'user', reasoningEffort: 'low', sandbox: sandboxOf(params), ...scenario.threadStart,
+  };
+}
 
 const server = serve({
   initialize: () => ({ userAgent: 'fake' }),
@@ -63,12 +102,23 @@ const server = serve({
     requiresOpenaiAuth: true, userId: 'user-SECRETID',
     account: 'account' in scenario ? scenario.account : { type: 'chatgpt', email: 'owner@example.com', planType: 'pro', workspaceName: 'SECRETWS' },
   }),
-  'account/rateLimits/read': () => ({
-    accountId: 'acct-SECRETID', ordinaryUsageAllowed: true,
-    rateLimits: { planType: 'pro', primary: { usedPercent: 10, windowDurationMins: 10080, resetsAt: 1797706382 }, secondary: null },
-    ...scenario.quota,
+  'account/rateLimits/read': () => {
+    const [next, ...later] = scenario.quotas || [];
+    if (later.length) scenario.quotas = later;
+    const { rateLimits, updates, ...quota } = next || scenario.quota || {};
+    sendLimits(updates);
+    return {
+      accountId: 'acct-SECRETID', ordinaryUsageAllowed: true, rateLimitsByLimitId: null, ...quota,
+      rateLimits: {
+        credits: { hasCredits: false, unlimited: false, balance: null },
+        ...(rateLimits || { planType: 'pro', primary: { usedPercent: 10, windowDurationMins: 10080, resetsAt: 1797706382 }, secondary: null }),
+      },
+    };
+  },
+  'config/read': ({ includeLayers }) => ({
+    origins: {}, config: scenario.config || { mcp_servers: { docs: { env: { TOKEN: 'SECRETCONF' } }, 'my-db': {} } },
+    ...(includeLayers && { layers: 'layers' in scenario ? scenario.layers : [{ name: { type: 'user', file: path.join(process.env.HOME, '.codex/config.toml'), profile: null }, version: '1', config: {} }] }),
   }),
-  'config/read': () => ({ origins: {}, config: scenario.config || { mcp_servers: { docs: { env: { TOKEN: 'SECRETCONF' } }, 'my-db': {} } } }),
   'model/list': ({ cursor }) => {
     const pages = scenario.models || MODELS;
     const index = Number(cursor || 0);

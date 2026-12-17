@@ -11,7 +11,9 @@ const path = require('path');
 // (`- deps: [WU-001]`, `- file_scope: [a.ts, b.ts]`). Unknown fields (spec, dod,
 // checkpoint) are ignored. Anything that cannot be read is reported through the
 // plan warnings instead of being silently treated as empty. Rule of thumb: a
-// notation that cannot be read with certainty is NOT read and produces a warning.
+// notation that cannot be read with certainty (an indented field, another bullet, a
+// missing colon, ...) is NOT read and produces a warning. No list of spellings is ever
+// complete, so a WU that has no `deps` field but names another WU somewhere warns too.
 // Fenced code blocks (``` / ~~~) are skipped entirely.
 function parsePlan(planText, isolateFileScope = false) {
   const lines = planText.split('\n');
@@ -20,7 +22,9 @@ function parsePlan(planText, isolateFileScope = false) {
   let listKey = null; // 'file_scope' | 'deps' while consuming a multiline list
   let listCount = 0; // items read for the open list
   let listIndent = null; // indentation of the first item; later items must match
+  let inlineKey = null; // field with an inline value on the line(s) just above
   let fence = null; // opening fence marker while inside a fenced code block
+  const oddHeaders = []; // headings that name a WU but are not a readable WU header
 
   const headerRe = /^###\s+(WU-[A-Za-z0-9_-]+):/;
   const idRe = /^WU-[A-Za-z0-9_-]+$/; // same id charset as headerRe
@@ -35,6 +39,29 @@ function parsePlan(planText, isolateFileScope = false) {
   // A top-level `- key: ...` / `- **key:** ...` bullet (any field), as opposed to prose.
   const anyFieldRe = /^[-*]\s*\**\s*[A-Za-z_][\w -]*(?::|\*\*:)/;
   const listItemRe = /^(\s+)[-*]\s+(.+?)\s*$/;
+  // A heading (or a bold `**WU-002: title**` line) that names a WU, for oddHeaders.
+  const headingRe = /^[\s>*+-]*(?:#{1,6}|\*\*(?=WU[-_ ]?\w+:))/i;
+  const wuNameRe = /\bWU(?:[-_]([A-Za-z0-9][\w-]*)| ?(\d[\w-]*))/gi;
+
+  // Detection only (nothing is read here): does this text hold a scope/deps field in ANY
+  // spelling? Emphasis, quotes and bullets/numbers/checkboxes in front are ignored.
+  const NAME = '(?:file[ -]?scopes?|deps?|dependenc(?:y|ies)|depends?(?:[ -]?on)?)';
+  const leadRe = /^(?:\s|[-+*>|#•–—]|\d+[.)]|\[[ xX]?\])+/;
+  const startRe = new RegExp(`^(${NAME})\\b\\s*(?:\\([^)]*\\)\\s*)?([:=：|→]|[-=]>|-(?=\\s)|[–—])?\\s*(.*)$`, 'i');
+  const insideRe = new RegExp(`(?:^|[^\\w/.-])${NAME}\\s*[:=：]\\s*(?:\\[|WU-)`, 'i');
+  const holdsField = (text, inList = false) => {
+    const plain = text.replace(/[\u200b-\u200d\ufeff*_`"'~]/g, '').trimEnd();
+    if (insideRe.test(plain)) return true;
+    const m = plain.replace(leadRe, '').match(startRe);
+    if (!m) return false;
+    const [, name, separator, rest] = m;
+    // Nothing after the name: a list follows (a directory is written `deps/`).
+    if (!rest || /^(?:\[|WU-)/i.test(rest)) return true;
+    // `Dependencies: none added` is prose: it names no work unit, so nothing is lost. In a
+    // file_scope list no such prose is expected.
+    if (inList && /^none\b/i.test(rest)) return true;
+    return Boolean(separator) && (inList || /^file/i.test(name) || /WU-|\[/i.test(rest));
+  };
 
   // Drop a trailing `<!-- note -->` or ` # note`, then quotes/backticks around a value.
   const stripNote = (s) => s.replace(/\s*<!--.*?-->\s*$/, '').replace(/\s+#.*$/, '').trim();
@@ -78,6 +105,9 @@ function parsePlan(planText, isolateFileScope = false) {
         return false;
       }
       current.deps.push(v);
+    } else if (/(?:^|[\s["'`(])WU-|:[*_`]*(?:\s|$)|\s[=[]/.test(v)) {
+      current.parseWarnings.push(`${current.id}: file_scope value "${v}" is a work-unit id or a "name: value" line, not a path; it was NOT read.`);
+      return false;
     } else {
       current.fileScope.push(path.posix.normalize(v)); // `./a.ts` === `a.ts`
     }
@@ -97,6 +127,10 @@ function parsePlan(planText, isolateFileScope = false) {
   const pushCurrent = () => {
     if (!current) return;
     closeList();
+    if (!current.depsDeclared && current.mention) {
+      warn(`no deps field was read, but "${current.mention}" names another work unit; ` +
+        'declare it as `- deps: [WU-...]` (or write `- deps: []`).');
+    }
     // `file_scope: []` is a deliberate declaration; a missing/bare/unreadable field is not.
     if (current.fileScope.length === 0 && !current.scopeDeclaredEmpty) {
       warn('file_scope is missing, empty, or unreadable — ' +
@@ -118,9 +152,11 @@ function parsePlan(planText, isolateFileScope = false) {
     if (f && !line.slice(line.indexOf(f[1]) + f[1].length).includes(f[1][0])) { fence = f[1]; continue; }
 
     const h = line.match(headerRe);
+    if (!h && headingRe.test(line)) oddHeaders.push(line.trim());
     if (h) {
       pushCurrent();
-      current = { id: h[1], deps: [], fileScope: [], parseWarnings: [], scopeDeclaredEmpty: false };
+      current = { id: h[1], deps: [], fileScope: [], parseWarnings: [], scopeDeclaredEmpty: false, depsDeclared: false, mention: null };
+      inlineKey = null;
       listKey = null;
       listCount = 0;
       listIndent = null;
@@ -134,7 +170,13 @@ function parsePlan(planText, isolateFileScope = false) {
       closeList();
       const key = field[1].toLowerCase();
       const value = stripNote(field[2]);
-      const bracket = value.match(/^\[(.*)\]\s*(?:\(.*\))?$/);
+      if (key === 'deps') current.depsDeclared = true;
+      inlineKey = value === '' ? null : key;
+      if (key === 'file_scope' && holdsField(value, true)) {
+        warn(`file_scope value "${value}" also holds a deps/file_scope field; write one field per line — it was NOT read.`);
+        continue;
+      }
+      const bracket = value.match(/^\[(.*)\]\s*((?:\(.*\))?)$/);
       const parts = bracket ? splitInline(bracket[1]) : null;
       if (value === '') {
         listKey = key; // multiline list follows
@@ -142,6 +184,8 @@ function parsePlan(planText, isolateFileScope = false) {
         let n = 0;
         for (const raw of parts) if (add(key, raw)) n += 1;
         if (n === 0 && key === 'file_scope' && parts.every((p) => !p.trim())) current.scopeDeclaredEmpty = true;
+        const unread = key === 'deps' && (bracket[2].match(/WU-[A-Za-z0-9_-]+/g) || []).filter((id) => !current.deps.includes(id));
+        if (unread && unread.length) warn(`deps note "${bracket[2]}" names ${unread.join(', ')}, which was NOT read; put it inside the brackets.`);
       } else if (key === 'deps' && /^(none|n\/a|—|–|-)$/i.test(value)) {
         // an explicit "no dependencies" spelling
       } else if (bracket) {
@@ -153,8 +197,17 @@ function parsePlan(planText, isolateFileScope = false) {
       continue;
     }
 
+    if (!current.mention && [...line.matchAll(/(?:^|[^\w/.-])(WU-[A-Za-z0-9_-]+)/g)].some((m) => m[1] !== current.id)) {
+      current.mention = line.trim();
+    }
+
     if (listKey) {
       if (line.trim() === '') continue; // a blank line inside a list does not end it
+      if (listKey === 'file_scope' && /^\s/.test(line) && holdsField(line, true)) {
+        warn(`"${line.trim()}" inside the file_scope list looks like a field of its own; start it at the beginning of a line — it and the indented items after it were NOT read.`);
+        closeList(); // what follows may be that field's items, never paths of this list
+        continue;
+      }
       const item = line.match(listItemRe);
       if (item) {
         // Items must be indented deeper than the field line, all at the first item's indent.
@@ -175,11 +228,21 @@ function parsePlan(planText, isolateFileScope = false) {
       // certainly the intended first item written without indentation: warn, never read it.
       if (listCount === 0 && /^[-*]\s/.test(line) && !anyFieldRe.test(line)) {
         warn(`unindented item "${line.trim()}" after the ${listKey} header was NOT read; indent list items under the field.`);
+      } else if (listCount > 0 && (listKey === 'deps' ? /^(?:[-*+]\s*)?["'`*_[]*WU-/i : /^[-*+]\s+["'`]?[^\s:]*(?:\/[^\s:]*|\.\w+)["'`]?\s*$/).test(line)) {
+        warn(`unindented item "${line.trim()}" after the ${listKey} list was NOT read; indent it like the items above.`);
       }
       closeList();
     }
 
-    if (unknownFieldRe.test(line)) {
+    const oddField = unknownFieldRe.test(line) || holdsField(line);
+    if (line.trim() !== '') {
+      // `- deps: []` followed by an indented list: two answers for one field.
+      if (!/^\s/.test(line)) inlineKey = null;
+      else if (inlineKey && !oddField && (/^\s+[-*+]\s/.test(line) || (inlineKey === 'deps' && /^\s+(?!\s|<!--).*WU-/.test(line)))) {
+        warn(`"${line.trim()}" under the inline ${inlineKey} value was NOT read; use either [a, b] or an indented list.`);
+      }
+    }
+    if (oddField) {
       warn(`unrecognised field notation "${line.trim()}" — use \`- file_scope:\` / \`- deps:\` ` +
         '(plain or **bold**), a multiline list or [a, b]; it was NOT read.');
     }
@@ -187,6 +250,14 @@ function parsePlan(planText, isolateFileScope = false) {
   pushCurrent();
 
   const parseWarnings = wus.flatMap((w) => w.parseWarnings);
+  const known = new Set(wus.map((w) => w.id.toUpperCase()));
+  for (const header of oddHeaders) {
+    // A heading about a WU that was read (a note, a review log) is ordinary text.
+    const named = [...header.matchAll(wuNameRe)].map((m) => `WU-${m[1] || m[2]}`.toUpperCase());
+    if (named.length && !named.some((id) => known.has(id))) {
+      parseWarnings.push(`${named[0]}: header "${header}" is not readable (use \`### ${named[0]}: title\`), so this WU was NOT read.`);
+    }
+  }
   // A fence still open at the end swallowed everything after it: say so (also with zero WUs read).
   if (fence) parseWarnings.push(`unterminated code fence (${fence}): the text after it was NOT read.`);
   return { wus, warnings: [...parseWarnings, ...computePlanWarnings(wus, isolateFileScope)] };

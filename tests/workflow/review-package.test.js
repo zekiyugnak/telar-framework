@@ -22,8 +22,8 @@ const refuses = async (repo, errorClass, options, provider = 'codex') => {
 };
 
 test('a repository cannot bring its own permission', async () => {
-  const source = project({ permissions: null });
-  source.write('.tl-telar/models.json', JSON.stringify({ external_review: ['codex', 'gemini-free'] }));
+  const source = project({ settings: null });
+  source.write('.tl-telar/models.json', JSON.stringify(harness.ALLOW_ALL));
   source.git('add', '-f', '.tl-telar/models.json');
   source.git('commit', '-q', '-m', 'permission');
   const clone = `${source.dir}-clone`;
@@ -40,6 +40,25 @@ test('a repository cannot bring its own permission', async () => {
   assert.equal(result.runId, null);
 });
 
+test('git variables in the environment do not weaken the permission check', async () => {
+  const tracked = project();
+  tracked.git('add', '-f', '.tl-telar/models.json');
+  tracked.git('commit', '-q', '-m', 'permission');
+  const visible = project({ ignored: false });
+  const other = project();
+  const cases = [
+    [tracked, { GIT_INDEX_FILE: path.join(harness.SANDBOX, 'no-index') }],
+    [tracked, { GIT_DIR: path.join(other.dir, '.git'), GIT_WORK_TREE: tracked.dir }],
+    [visible, { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.excludesFile', GIT_CONFIG_VALUE_0: path.join(other.dir, '.gitignore') }],
+    [visible, { GIT_CONFIG_PARAMETERS: `'core.excludesFile'='${path.join(other.dir, '.gitignore')}'` }],
+  ];
+  for (const [repo, env] of cases) {
+    Object.assign(process.env, env);
+    try { await refuses(repo, 'not_permitted'); }
+    finally { for (const name of Object.keys(env)) delete process.env[name]; }
+  }
+});
+
 test('run records need an ignored directory', async () => {
   const repo = project();
   repo.write('.gitignore', '.tl-telar/models.json\n');
@@ -51,9 +70,18 @@ test('secret file names are recognized in any case and Unicode spelling', () => 
   const secret = ['.env', '.env.local', 'prod.env', '.envrc', '.env-prod', '.env_local', '.ENV.local', '.env.example.local', '.npmrc', 'a/.netrc', '.pypirc',
     'credentials', 'credentials.json', '.aws/config', '.ssh/config', 'app/Credentials/b.json', 'secrets.yaml', 'SECRETS/x.txt', 'ſecrets/a.txt',
     'service-account.json', 'service-account-prod.json', 'service_account.json', 'android/app/google-services.json', 'ios/GoogleService-Info.plist',
-    'id_rsa', 'id_ecdsa', 'id_ed25519.pub', 'a/b.key', 'b.Key', 'x.pem', 'x.p12', 'x.pfx', 'x.jks', 'x.KEYSTORE', 'android/key.properties'];
-  for (const name of secret) assert.throws(() => checkSecretName(name), (error) => error.errorClass === 'secret_blocked' && error.message === name, name);
-  for (const name of ['.env.example', 'a/.env.sample', '.env.template', 'src/environment.ts', 'src/keyboard.ts', 'src/credentials-form.tsx', 'lib/secretsanta.dart', 'docs/keys.md', 'service-account.md']) {
+    'id_rsa', 'id_ecdsa', 'id_ed25519.pub', 'a/b.key', 'b.Key', 'x.pem', 'x.p12', 'x.pfx', 'x.jks', 'x.KEYSTORE', 'android/key.properties',
+    '.git-credentials', '.pgpass', '.kube/config', 'kubeconfig', '.docker/config.json', 'infra/prod.tfvars', 'prod.auto.tfvars.json', 'terraform.tfstate', 'terraform.tfstate.backup', '.htpasswd',
+    '.dev.vars', '.dev.vars.production', 'backup.env.bak', 'prod.env.local', 'prod.env.example.bak', '.codex2/auth.json', 'firebase-adminsdk-abc.json', 'my-app-firebase-adminsdk-x1-0a.json',
+    'local.settings.json', 'application_default_credentials.json', '.vault-token', 'vault-password.txt', '.vault_pass', '.my.cnf', '.gnupg/x', 'x.ppk', 'x.kdbx', 'keystore.properties', '.terraformrc',
+    'auth.json', '.codex/auth.json', 'home/.Composer/Auth.json', 'share/opencode/auth.json', 'tests/.auth/auth.json', 'app/.docker/config.json', '.kube/config.prod', '.kube/config/prod', '.kube/eu/prod.kubeconfig',
+    '.azure/accessTokens.json', '.azure/azureProfile.json', '.azure/msal_token_cache.bin', '.azure/service_principal_entries.json', '.azure/dev/.env', '.gcloud/key.json', '.gcloud/credentials.db', 'app.env.json', 'prod.env.ts.bak'];
+  // The name alone decides, and the message says so: nobody should look for a secret that was never seen.
+  const message = (name) => `${name}. The file NAME matches a rule for secret files; its content was not read`;
+  for (const name of secret) assert.throws(() => checkSecretName(name), (error) => error.errorClass === 'secret_blocked' && error.message === message(name), name);
+  for (const name of ['.env.example', 'a/.env.sample', '.env.template', 'src/environment.ts', 'src/keyboard.ts', 'src/credentials-form.tsx', 'lib/secretsanta.dart', 'docs/keys.md', 'service-account.md',
+    'prod.env.example', '.dev.vars.example', 'src/auth.ts', 'main.tf', 'prod.tfvars.example', 'docker/config.json', 'docker-compose.yml', 'vite-env.d.ts', 'firebase.json',
+    'locales/en/auth.json', 'src/schemas/auth.json', '.docker/nginx.conf', '.docker/php/Dockerfile', '.azure/pipelines.yml', '.kube/deployment.yaml', '.gcloud/cloudbuild.yaml', 'src/app.env.ts', 'src/app.env.d.ts', 'src/app.env.test.ts', 'lib/app.env.dart']) {
     assert.doesNotThrow(() => checkSecretName(name), name);
   }
 });
@@ -113,8 +141,8 @@ test('secrets block the package: deleted, renamed, in context, in UTF-16, in the
   await refuses(intent, 'secret_blocked');
 });
 
-test('a file that git stores encrypted is a secret', async () => {
-  for (const filter of ['git-crypt', 'git-crypt-team', 'crypt']) {
+test('a file that git may store encrypted is a secret: every filter except Git LFS counts', async () => {
+  for (const filter of ['git-crypt', 'crypt', 'strongbox', 'sops']) {
     const repo = project();
     repo.write('.gitattributes', `config/*.yaml filter=${filter}\n*.js filter=lfs\n`);
     repo.write('config/prod.yaml', 'plaintext in the working tree\n');

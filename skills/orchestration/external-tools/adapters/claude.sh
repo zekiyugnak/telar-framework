@@ -7,6 +7,14 @@
 # Unlike compat.sh it does NOT swap the endpoint: it runs the ambient `claude` with the
 # user's own Claude auth (native tier), just from OUTSIDE the Claude harness.
 #
+# SUBSCRIPTION ONLY: the CLI gets no ANTHROPIC_* variable and no other key, and it only runs when
+# `claude auth status` shows a claude.ai subscription and the local command /usage shows that usage credits
+# cannot pay. Otherwise the call stops with paid_route_blocked and says what to do. `health` only checks the
+# sign-in. Stricter than the shared runner, which lets accounts with credits run up to 80% of a limit: this
+# adapter cannot watch the limit during a call.
+#
+# A review runs in an empty directory, so that Claude does not find files such as .env next to the change.
+#
 # THE ANTI-NEST RULE: this adapter must NEVER be used when the active host IS claude —
 # there Claude runs natively in-harness and re-invoking `claude` would nest a second CLI.
 # The dispatcher enforces this (resolve-role marks claude models native on a claude host,
@@ -16,12 +24,16 @@
 # Commands (same envelope contract as codex.sh / compat.sh):
 #   claude.sh health    --tool-name claude [--model opus]
 #   claude.sh implement --tool-name claude --worktree <path> --prompt-file <path> [--model M] [--timeout S] [--attempt N] [--context-dir <dir>]
-#   claude.sh review    --tool-name claude --worktree <path> --rubric-file <path> --spec-file <path> [--model M] [--timeout S] [--attempt N]
+#   claude.sh review    --tool-name claude --worktree <path> --rubric-file <path> --spec-file <path> [--base <commit>] [--paths <path>]... [--model M] [--timeout S] [--attempt N]
+#
+# Claude is the fixed base of Telar, so it needs no permission of the project. The secret checks of a
+# review apply to it as well.
 
 set -euo pipefail
 
-# Locate _common.sh via BASH_SOURCE (works when executed OR sourced by a unit test).
+# Locate the helpers via BASH_SOURCE (works when executed OR sourced by a unit test).
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_common.sh"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_telar.sh"
 
 # The Claude CLI. Overridable for tests via CLAUDE_ADAPTER_CMD (COMPAT_CLI_CMD honored for parity).
 CLAUDE_CMD="${CLAUDE_ADAPTER_CMD:-${COMPAT_CLI_CMD:-claude}}"
@@ -29,19 +41,84 @@ CLAUDE_CMD="${CLAUDE_ADAPTER_CMD:-${COMPAT_CLI_CMD:-claude}}"
 PERM_FLAG="--permission-mode"
 PERM_MODE="bypassPermissions"
 
+# The whole environment of every `claude` call. USER is needed for the sign-in in the macOS keychain.
+CLEAN_ENV=(env -i)
+for name in HOME PATH USER LOGNAME SHELL TMPDIR LANG LC_ALL LC_CTYPE TERM CLAUDE_CONFIG_DIR; do
+  if [[ -n "${!name:-}" ]]; then CLEAN_ENV+=("$name=${!name}"); fi
+done
+unset name
+
 # ---------------------------------------------------------------------------
 # parse_claude_args() — capture the claude-specific flags. Leaves the standard
 # flags for parse_args (which ignores unknown flags).
 # ---------------------------------------------------------------------------
 parse_claude_args() {
   CLAUDE_TOOL_NAME="claude"
-  local prev=""
+  local prev="" arg
   for arg in "$@"; do
     case "$prev" in
       --tool-name) CLAUDE_TOOL_NAME="$arg" ;;
     esac
     prev="$arg"
   done
+}
+
+# ---------------------------------------------------------------------------
+# has_subscription <dir> — for health: true only when the CLI itself reports a claude.ai subscription, asked
+# in the directory and the environment of the real call, because project settings count as well.
+# ---------------------------------------------------------------------------
+NO_SUBSCRIPTION="claude auth status does not show a claude.ai subscription, so this call could be billed by use; run 'claude auth login' with the Claude account"
+has_subscription() {
+  local answer
+  answer="$(cd "$1" && "${CLEAN_ENV[@]}" "$CLAUDE_CMD" auth status 2>/dev/null)" || return 1
+  printf '%s' "$answer" | jq -e '.loggedIn == true and .authMethod == "claude.ai" and .apiProvider == "firstParty"
+    and ((.subscriptionType // "") | . != "" and . != "free")' >/dev/null 2>&1
+}
+
+# Asks the provider of the shared runner how a call would be paid. Prints "ok" or the refusal as JSON.
+# Arguments: provider file, claude command, directory of the call, model, reporting name. No apostrophes in here.
+PAID_CHECK='
+const [file, program, cwd, model, tool] = process.argv.slice(1);
+// Ending this process also ends the claude process that it started.
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => process.exit(1));
+const SET_MODEL = "Set the model to opus or sonnet (adapters.claude.model in .tl-telar/external-tools.yaml, or --model), or turn usage credits off in the settings of the Claude account";
+
+function problem({ quota, models }) {
+  const { allowed, credits, creditModels } = quota;
+  if (credits === true) return "usage credits are on for this Claude account and could pay for this call, because the plan limit cannot be watched while Claude works here. Turn usage credits off in the settings of the Claude account, then try again";
+  if (credits !== false) return "claude /usage does not say whether usage credits are off, so they could pay for this call. Run /usage in Claude Code and check that it shows the limits of the plan and that usage credits are off; update Claude Code if it shows nothing, then try again";
+  if (allowed !== true) return "claude /usage does not confirm that the plan covers this call, so it could be billed by use. Run /usage in Claude Code and check that it shows the limits of the plan, then try again";
+  if (!creditModels.length) return undefined;
+  // The account does not say that credits are off, and they can pay for some models from the start.
+  // A name can be a family or a full model name. One that shows no family could be such a model.
+  const name = model.toLowerCase();
+  if (!name) return `No model is set, and usage credits could pay for the default model. ${SET_MODEL}`;
+  if (creditModels.some((family) => name.includes(family)) || !models.some((entry) => name.includes(entry.name))) return `usage credits could pay for ${model} from the start. ${SET_MODEL}`;
+  return undefined;
+}
+
+async function check() {
+  const ClaudeCli = require(file);
+  const claude = new ClaudeCli({ command: [program], cwd, deadline: Date.now() + 60000, timing: { requestMs: 30000, interruptMs: 1000, graceMs: 2000 } });
+  try { return problem(await claude.preflight()); } finally { await claude.close(); }
+}
+
+check().catch((error) => `the check of the Claude account failed: ${error.message}`).then((detail) => {
+  process.stdout.write(detail ? JSON.stringify({ error_type: "paid_route_blocked", tool, detail: `${detail}. Nothing was sent.` }) : "ok");
+});
+'
+
+# require_subscription <dir> — stops a run that something else than the subscription could pay. <dir> is the
+# directory of the real call. Call after the arguments were checked. The check gets no key either.
+require_subscription() {
+  local answer
+  answer="$("${CLEAN_ENV[@]}" node -e "$PAID_CHECK" -- "$TELAR_SCRIPTS/providers/claude-cli.js" "$CLAUDE_CMD" "$1" "${XT_MODEL:-}" "$CLAUDE_TOOL_NAME" 2>/dev/null)" || answer=""
+  if [[ "$answer" == "ok" ]]; then return 0; fi
+  if [[ -z "$answer" ]]; then
+    answer="{\"error_type\":\"paid_route_blocked\",\"tool\":\"$CLAUDE_TOOL_NAME\",\"detail\":\"it could not be checked how this call would be paid, so nothing was sent; check that node is installed and that the Telar plugin is complete\"}"
+  fi
+  printf '%s\n' "$answer"
+  return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -92,9 +169,9 @@ cmd_health() {
       "$tool" "$model"
     return 0
   fi
-  version="$("$CLAUDE_CMD" --version 2>/dev/null | tr -d '\n' | xargs || printf 'unknown')"
-  # Native Claude uses the CLI's own login; a present binary reporting a version is our readiness signal.
-  auth_valid=true
+  version="$("${CLEAN_ENV[@]}" "$CLAUDE_CMD" --version 2>/dev/null | tr -d '\n' | xargs || printf 'unknown')"
+  parse_args "$@"
+  if has_subscription "${XT_WORKTREE:-$PWD}"; then auth_valid=true; else status="unavailable"; detail="$NO_SUBSCRIPTION"; fi
 
   if command -v jq >/dev/null 2>&1; then
     jq -n --arg tool "$tool" --arg status "$status" --arg version "$version" \
@@ -106,14 +183,17 @@ cmd_health() {
   fi
 }
 
-# Shared: run claude headless inside the worktree. Args after the prompt are extra claude flags.
+# Shared: run claude headless. Arguments: working directory, timeout, stdout file, stderr file, prompt file
+# (absolute); the rest are extra claude flags.
 run_claude() {
-  local timeout_secs="$1" stdout_file="$2" stderr_file="$3" prompt="$4"; shift 4
+  local workdir="$1" timeout_secs="$2" stdout_file="$3" stderr_file="$4" prompt_file="$5"; shift 5
   local exit_code=0
-  # Run inside the worktree so edits land there. No endpoint swap — native Claude auth.
-  ( cd "$XT_WORKTREE" && \
+  # No endpoint swap — native Claude auth. The prompt is opened by the inner shell, because safe_invoke can
+  # start the command in the background, where bash replaces stdin.
+  ( cd "$workdir" && \
     safe_invoke "$timeout_secs" "$stdout_file" "$stderr_file" \
-      "$CLAUDE_CMD" -p "$prompt" --output-format json "$@" \
+      "${CLEAN_ENV[@]}" bash -c 'prompt="$1"; shift; exec "$@" <"$prompt"' _ \
+      "$prompt_file" "$CLAUDE_CMD" -p --output-format json "$@" \
   ) || exit_code=$?
   return "$exit_code"
 }
@@ -131,17 +211,18 @@ cmd_implement() {
   [[ -n "$XT_PROMPT_FILE" ]] || { printf 'Error: --prompt-file is required\n' >&2; return 1; }
   [[ -d "$XT_WORKTREE" ]]    || { printf 'Error: worktree does not exist: %s\n' "$XT_WORKTREE" >&2; return 1; }
   [[ -f "$XT_PROMPT_FILE" ]] || { printf 'Error: prompt file does not exist: %s\n' "$XT_PROMPT_FILE" >&2; return 1; }
+  require_subscription "$XT_WORKTREE" || return 1
 
   local tmp_dir; tmp_dir="$(create_secure_tmp)"
   local stdout_file="${tmp_dir}/stdout.json" stderr_file="${tmp_dir}/stderr.log"
-  local prompt_content; prompt_content="$(cat "$XT_PROMPT_FILE")"
+  cp"$XT_PROMPT_FILE" "$tmp_dir/prompt.md"
 
   local model_flags=()
   [[ -n "${XT_MODEL:-}" ]] && model_flags+=(--model "$XT_MODEL")
 
   local start_time; start_time="$(date +%s)"
   local exit_code=0
-  run_claude "$XT_TIMEOUT" "$stdout_file" "$stderr_file" "$prompt_content" \
+  run_claude "$XT_WORKTREE" "$XT_TIMEOUT" "$stdout_file" "$stderr_file" "$tmp_dir/prompt.md" \
     "$PERM_FLAG" "$PERM_MODE" "${model_flags[@]+"${model_flags[@]}"}" || exit_code=$?
   local duration=$(( $(date +%s) - start_time ))
 
@@ -202,13 +283,9 @@ cmd_review() {
   local tmp_dir; tmp_dir="$(create_secure_tmp)"
   local stdout_file="${tmp_dir}/stdout.json" stderr_file="${tmp_dir}/stderr.log"
 
-  local diff_content; diff_content="$(git -C "$XT_WORKTREE" diff HEAD 2>/dev/null || true)"
-  [[ -z "$diff_content" ]] && diff_content="$(git -C "$XT_WORKTREE" diff HEAD~1 HEAD 2>/dev/null || true)"
-  local rubric_content; rubric_content="$(cat "$XT_RUBRIC_FILE")"
-  local spec_content; spec_content="$(cat "$XT_SPEC_FILE")"
-
-  local review_prompt
-  review_prompt="You are a code reviewer. Review the following code changes against the rubric and specification. Do NOT edit any files."$'\n\n## Git Diff\n```diff\n'"${diff_content}"$'\n```\n\n## Review Rubric\n'"${rubric_content}"$'\n\n## Specification\n'"${spec_content}"$'\n\n## Instructions\nEvaluate each rubric criterion against the diff/spec. Output structured JSON with keys: "verdict" (PASS|FAIL), "issues" (array), "summary". FAIL if any BLOCKING issue is found.\n'
+  local scratch="${tmp_dir}/scratch"; mkdir -p "$scratch"
+  require_subscription "$scratch" || { rm -rf "$tmp_dir"; return 1; }
+  prepare_review "$tool" "$tmp_dir/prompt.md" "$@" || { rm -rf "$tmp_dir"; return 1; }
 
   local model_flags=()
   [[ -n "${XT_MODEL:-}" ]] && model_flags+=(--model "$XT_MODEL")
@@ -216,7 +293,7 @@ cmd_review() {
   local start_time; start_time="$(date +%s)"
   local exit_code=0
   # Review is read-only: plan permission mode, no autonomous edits.
-  run_claude "$XT_TIMEOUT" "$stdout_file" "$stderr_file" "$review_prompt" \
+  run_claude "$scratch" "$XT_TIMEOUT" "$stdout_file" "$stderr_file" "$tmp_dir/prompt.md" \
     "$PERM_FLAG" "plan" "${model_flags[@]+"${model_flags[@]}"}" || exit_code=$?
   local duration=$(( $(date +%s) - start_time ))
 
@@ -225,7 +302,7 @@ cmd_review() {
   [[ -f "$stdout_file" ]] && cp "$stdout_file" "$raw_log_file"
 
   if [[ "$exit_code" -ne 0 ]]; then
-    local error_json; error_json="$(emit_error "$tool" "review" "$model" "$XT_ATTEMPT" "$exit_code" "$stderr_file" "$duration" "$raw_log_file")"
+    local error_json; error_json="$(with_review_base "$(emit_error "$tool" "review" "$model" "$XT_ATTEMPT" "$exit_code" "$stderr_file" "$duration" "$raw_log_file")")"
     log_session "$error_json"; printf '%s\n' "$error_json"; rm -rf "$tmp_dir"; return 1
   fi
 
@@ -246,6 +323,7 @@ cmd_review() {
 
   local result_json; result_json="$(emit_json "$tool" "review" "$model" "$XT_ATTEMPT" "$exit_code" \
     "$branch" "$git_sha" "[]" '{"additions": 0, "deletions": 0}' "$duration" "$cost_json" "$review_text_file")"
+  result_json="$(with_review_base "$result_json")"
   log_session "$result_json"; printf '%s\n' "$result_json"; rm -rf "$tmp_dir"
 }
 
@@ -270,6 +348,8 @@ External Claude adapter (drives the native claude CLI from a non-Claude host).
   --tool-name <name>      Reporting name (default "claude")
   --worktree <path>       Git worktree (implement/review)
   --prompt-file <path>    Prompt (implement); --rubric-file/--spec-file (review)
+  --base <commit>         Where the change started (review); needed when the work is already committed
+  --paths <path>          Review only this file or directory; repeatable
   --model <id>            Claude tier (opus|sonnet|fable)
   --timeout <seconds>     Timeout (default 300); --attempt N; --context-dir <dir>
 NOTE: never used when the active host is claude (native Claude is used instead).

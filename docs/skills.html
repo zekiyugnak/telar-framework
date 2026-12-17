@@ -905,7 +905,7 @@
 
   <!-- WORKFLOW -->
   <section class="group">
-    <h2 id="workflow">Workflow &amp; Meta <span class="gc">12</span></h2>
+    <h2 id="workflow">Workflow &amp; Meta <span class="gc">13</span></h2>
     <div class="cards">
       <article class="card" data-search="requirements-gather requirements discovery figma document-driven gap-analysis product">
         <div class="card-head"><h3>requirements-gather</h3></div>
@@ -1044,6 +1044,18 @@
           <li>Prefer a little duplication over a premature shared abstraction</li>
           <li>Mechanical Clean Code, SOLID and Fowler code smells without dogmatic over-application</li>
         </ul><a class="src" href="https://github.com/zekiyugnak/telar-framework/blob/main/skills/clean-code.md">Source ↗</a></div>
+      </article>
+      <article class="card" data-search="telar-flow flow roles models review external gpt gemini sol context handoff models.json">
+        <div class="card-head"><h3>telar-flow</h3></div>
+        <p class="desc">Who does what in a job: default model per role, reviewers by risk, commands for the optional external models, and the context rules.</p>
+        <div class="chips"><span class="chip">roles</span><span class="chip">review</span><span class="chip">multi-model</span></div>
+        <button class="card-toggle" aria-expanded="false">Details</button>
+        <div class="card-detail" hidden><h4>Capabilities</h4><ul>
+          <li>Choose a model by role and reviewers by risk</li>
+          <li>Let optional external models research, criticise a plan, write code in a copy, or review</li>
+          <li>Every external model is off until the owner turns it on in <code>~/.telar/models.json</code>; Claude covers every role</li>
+          <li>Keep research, plan, build and closing in separate sessions</li>
+        </ul><a class="src" href="https://github.com/zekiyugnak/telar-framework/blob/main/skills/telar-flow/SKILL.md">Source ↗</a></div>
       </article>
     </div>
   </section>
@@ -1234,7 +1246,7 @@
       </article>
       <article class="card" data-search="external-tools orchestration external-ai multi-model dispatcher phase-beta codex gemini">
         <div class="card-head"><h3>external-tools</h3></div>
-        <p class="desc">Layer-B dispatcher for Codex/Gemini delegation (disabled by default).</p>
+        <p class="desc">Layer-B dispatcher for external model delegation. Optional, off by default, subscriptions only unless the owner opts in a tool paid by use.</p>
         <div class="chips"><span class="chip">multi-model</span><span class="chip">dispatcher</span></div>
         <button class="card-toggle" aria-expanded="false">Details</button>
         <div class="card-detail" hidden><h4>Capabilities</h4><ul>

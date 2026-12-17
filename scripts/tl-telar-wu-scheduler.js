@@ -12,15 +12,82 @@ const path = require('path');
 // checkpoint) are ignored. Anything that cannot be read is reported through the
 // plan warnings instead of being silently treated as empty. Rule of thumb: a
 // notation that cannot be read with certainty is NOT read and produces a warning.
+// A dependency stated anywhere else (`requires: WU-001`, "depends on WU-001", a title
+// "(after WU-001)", a `## Dependencies` section, a table with a deps column) is never read
+// either: it is compared with the `deps` that were read, and warns only when it is missing.
 // Fenced code blocks (``` / ~~~) are skipped entirely.
+
+// Where an id is only mentioned, wu-1, WU001 and WU-001 are the same unit.
+// ID and IDS must match a text in one way only: with two ways per id, a list that does not match
+// in the end takes twice as long for every further id.
+const ID = '(?:WU[-_ ]?\\d[\\w-]*|WU-[A-Za-z][\\w-]*)';
+const IDS = `${ID}(?:(?:\\s*(?:[,&+/]|(?<![\\w-])and\\b))+\\s*${ID})*`;
+const canonId = (s) => {
+  const body = s.replace(/^WU[-_ ]?/i, '').replace(/[-_]+$/, '').toUpperCase();
+  return /^\d+$/.test(body) ? String(Number(body)) : body;
+};
+const idsIn = (s) => (s.match(new RegExp(`\\b${ID}`, 'gi')) || []).map(canonId);
+const leadingIds = (s) => idsIn((s.match(new RegExp(`^[[(\\s]*(${IDS})`, 'i')) || ['', ''])[1]);
+
+const SEPARATOR = '(?:[:=：|→]|[-=]>|-(?=\\s)|[–—])';
+const DEPS_NAME = '(?:deps?|dependenc(?:y|ies)(?: on)?|depend(?:s|ent)?(?:[ -]?on)?|prerequisites?|prereqs?|blocked[ -]?by|requires?|needs?|after'
+  + '|(?:runs?|starts?|begins?|executes?|scheduled?|implemented)(?: only)? after|waits? (?:for|on))';
+// Who depends: another unit named in front, or words that can only mean the unit itself. Any other
+// subject or a negation ("the screen needs", "does not depend on") states nothing about this unit.
+const SUBJECT = `(?:${ID}|(?:this|it|the|unit|work|task|and|both|also|must|should|only|can|has|have|to|be|is|are|strictly)\\b)`;
+const WHO = `(?<who>(?:${SUBJECT}[\\s,:]+)*)`;
+const CLAUSE = `(?:^|[,;(|–—]\\s*|[.:!?]\\s+|\\s-\\s+)${WHO}`;
+const statedBy = (names) => new RegExp(
+  `${CLAUSE}(?<name>${names})\\b\\s*(?:\\([^)]*\\)\\s*)?(?<separator>${SEPARATOR})?\\s*`
+  + `(?<value>\\[[^\\]]*\\]?|(?:(?:the|work|units?|output|result|of|from)\\s+)*${IDS})(?![\\w-])(?!\\s*(?:\\?|:?\\s*(?:(?:is|was|were)\\s+)?(?:none|no|not|removed|dropped)\\b))`, 'gi');
+const STATED_DEP = statedBy(DEPS_NAME);
+// Looser wording, which counts only in a unit without any `deps` field.
+const LOOSE_FIELD = '(?:predecessors?|upstream)';
+const ONCE = `(?:once|when|after|as soon as)\\s+(?<value>${IDS})\\s+(?:is|are|has|have)\\s+(?:been\\s+)?(?:done|completed?|finished|merged|landed|ready|in place|available)\\b`;
+const LOOSE_DEPS = [
+  statedBy(`(?:buil(?:ds?|t|ding) (?:(?:up)?on|on top of)|rel(?:y|ies|ying) (?:up)?on|based on|${LOOSE_FIELD})`),
+  // "once WU-001 is done" orders this unit only as a whole clause or behind "start" and the like.
+  new RegExp(`(?:^|[.:]\\s+)${WHO}${ONCE}\\s*(?:$|[.;)])`, 'gi'),
+  new RegExp(`${CLAUSE}(?:start|begin|run|execute|implement|schedule)\\w*\\s+(?:only\\s+)?${ONCE}(?![^.;]*\\bWU)`, 'gi'),
+];
+const LOOSE_HEADER = new RegExp(`^${LOOSE_FIELD}\\s*${SEPARATOR}?$`, 'i');
+const DEPS_HEADER = new RegExp(`^${DEPS_NAME}\\s*(?:\\([^)]*\\)\\s*)?${SEPARATOR}?\\s*(?:\\[\\s*\\])?\\s*(?:#.*)?$`, 'i');
+const DEPS_COLUMN = new RegExp(`^${DEPS_NAME}$`, 'i');
+// An item that is nothing but ids, with at most a note behind them.
+const ID_ITEM = new RegExp(`^${IDS}\\s*(?:$|[(#,:|–—]|<!--|-\\s)`, 'i');
+const PAIR = new RegExp(`^${IDS}\\s*[:=]\\s*(.*)$`, 'i'); // `WU-002: WU-001`, below a dependencies heading
+const NOTE_IDS = new RegExp(`^\\(\\s*(?:(?:also|and|plus|after|then)\\s+|[+&]\\s*)*(${IDS})\\s*\\)$`, 'i'); // `deps: [] (also WU-001)`
+const DEPS_HEADING = /\b(?:deps|dependenc\w*|depends|prerequisites?)\b/i;
+const ORDER_HEADING = /\b(?:order|sequenc\w*|schedul\w*)\b/i;
+
+const LEAD = /^(?:\s|[-+*>|#•–—]|\d+[.)]|\[[ xX]?\])+/; // bullets, numbers, checkboxes, quote marks, hashes
+// The text of a line without emphasis, quotes and leading marks; `_` is a space outside WU ids.
+const plainText = (s) => s.replace(/[\p{Cf}*`"]|(?<!\w)'|'(?!\w)/gu, '')
+  .replace(/(\bWU-[\w-]*)|_/gi, (_, id) => (id ? id.replace(/_+$/, '') : ' ')).replace(/\s+/g, ' ').trim();
+
+const STATED_SCOPE = new RegExp(`(?:^|[,;(|]\\s*)file[ _-]?scopes?\\s*(?:\\([^)]*\\)\\s*)?${SEPARATOR}?\\s*(.*)$`, 'i');
+// The same for paths, where an underscore counts: only the ones used as emphasis go.
+const pathText = (s) => s.replace(/[*`]/g, '').replace(/\s+/g, ' ').replace(/(^|\s)_+|_+(?=[\s:]|$)/g, '$1').replace(LEAD, '');
+const PATH = /^(?:[^\s:[\]]*(?:\/[^\s:]*|\.\w+)|[A-Z]\w*file)$/; // also Makefile, Dockerfile, Podfile
+// An item that is nothing but one path, with at most a note behind it.
+const PATH_ITEM = /^\s*[-*+]\s+\S+\s*(?:$|[(#–—]|<!--|-\s)/;
+
 function parsePlan(planText, isolateFileScope = false) {
-  const lines = planText.split('\n');
+  const lines = planText.split(/\r?\n/);
   const wus = [];
   let current = null;
   let listKey = null; // 'file_scope' | 'deps' while consuming a multiline list
   let listCount = 0; // items read for the open list
   let listIndent = null; // indentation of the first item; later items must match
   let fence = null; // opening fence marker while inside a fenced code block
+  let at = 0; // number of the current line
+  let open = null; // 'file_scope' | 'deps' | 'loose': items below would belong to it, but are not read
+  let section = null; // 'deps' | 'order' below a plan-level heading about dependencies
+  let table = null; // column that holds dependencies in the open table (-1: none)
+  const stated = []; // { subjects: (WU | id)[], ids, text, firm, loose, at }: compared with deps at the end
+  const warnedAt = new Set(); // lines that already have a warning
+  const oddHeaders = []; // lines that look like the header of a WU that was not read
+  let maybeHeader = null; // the same, if fields follow
 
   const headerRe = /^###\s+(WU-[A-Za-z0-9_-]+):/;
   const idRe = /^WU-[A-Za-z0-9_-]+$/; // same id charset as headerRe
@@ -35,10 +102,76 @@ function parsePlan(planText, isolateFileScope = false) {
   // A top-level `- key: ...` / `- **key:** ...` bullet (any field), as opposed to prose.
   const anyFieldRe = /^[-*]\s*\**\s*[A-Za-z_][\w -]*(?::|\*\*:)/;
   const listItemRe = /^(\s+)[-*]\s+(.+?)\s*$/;
+  // `WU-002`, `[WU-002] title`, `WU 002 - title`: an id with a digit, then the rest of the line.
+  const unitNameRe = /^\[?(WU[-_ ]?\d[\w-]*|WU-[\w-]*\d[\w-]*)\]?\s*(.*)$/i;
 
   // Drop a trailing `<!-- note -->` or ` # note`, then quotes/backticks around a value.
   const stripNote = (s) => s.replace(/\s*<!--.*?-->\s*$/, '').replace(/\s+#.*$/, '').trim();
   const unquote = (s) => s.trim().replace(/^(["'`])(.*)\1$/, '$2').trim();
+
+  const state = (subjects, ids, firm, loose = false) => {
+    if (subjects.length && ids.length) stated.push({ subjects, ids, firm, loose, at, text: lines[at].trim() });
+  };
+  // Collect the dependencies a text states, in field form (firm) or in words. `about` is the unit
+  // the text belongs to; a unit named at the start of the text takes its place.
+  const collect = (raw, about, inOrder = false) => {
+    const text = plainText(raw).replace(LEAD, '');
+    if (!/WU/i.test(text)) return;
+    const own = leadingIds(text);
+    const subjects = own.length ? own : about;
+    const who = (prefix) => {
+      const named = idsIn(prefix);
+      return named.length ? named : subjects;
+    };
+    const isFirm = ({ separator, value }) => Boolean(separator) || value.startsWith('[');
+    for (const { groups: g } of text.matchAll(STATED_DEP)) {
+      // "after WU-001" alone is an order only in a title or in a section about the order.
+      if (/^after$/i.test(g.name) && !isFirm(g) && !inOrder) continue;
+      state(who(g.who), idsIn(g.value), isFirm(g));
+    }
+    for (const re of LOOSE_DEPS) for (const { groups: g } of text.matchAll(re)) {
+      // "predecessor of WU-003" is the opposite, so these two count only as a field.
+      if (/^(?:pred|upst)/i.test(g.name || '') && !isFirm(g)) continue;
+      state(who(g.who), idsIn(g.value), false, true);
+    }
+    if (section === 'deps') {
+      const pair = text.match(PAIR);
+      if (pair) state(own, leadingIds(pair[1]), false);
+    }
+  };
+  const statePath = (raw) => {
+    const value = unquote(stripNote(raw).split(/\s/)[0]);
+    if (PATH.test(value)) current.statedPaths.push({ path: path.posix.normalize(value), text: lines[at].trim() });
+  };
+  // Look at one line for dependencies and paths that the field parser does not read.
+  const observe = (line) => {
+    const text = plainText(line).replace(LEAD, '');
+    if (/^\s*\|/.test(line)) {
+      const cells = plainText(line).replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
+      if (table === null) table = cells.findIndex((c) => DEPS_COLUMN.test(c));
+      else if (table >= 0) {
+        const unit = cells.map((c, i) => (i === table ? [] : leadingIds(c))).find((ids) => ids.length);
+        state(unit || [], leadingIds(cells[table] || ''), true);
+      }
+    } else table = null;
+
+    const about = current && (!section || !current.fields.has('deps')) ? [current] : [];
+    if (current || section) collect(line, about, Boolean(section));
+    if (!current || text === '') return;
+    if ((open === 'deps' || open === 'loose') && ID_ITEM.test(text)) state(about, leadingIds(text), false, open === 'loose');
+    else if (open === 'file_scope' && PATH_ITEM.test(line)) statePath(line.replace(LEAD, ''));
+    else if (!/^\s/.test(line) || anyFieldRe.test(`- ${text}`)) open = null;
+
+    if (DEPS_HEADER.test(text)) open = 'deps';
+    else if (LOOSE_HEADER.test(text)) open = 'loose';
+    const scope = !(listKey && /^\s/.test(line)) && !fieldRe.test(line) && pathText(line).match(STATED_SCOPE);
+    if (scope) {
+      const value = stripNote(scope[1]);
+      if (/^(?:\[\s*\])?$/.test(value)) open = 'file_scope';
+      else if (value.startsWith('[')) value.replace(/^\[|\]?(?:\s*\(.*\))?$/g, '').split(',').forEach((p) => statePath(p.trim()));
+      else if (!/\s/.test(value)) statePath(value);
+    }
+  };
 
   // Split an inline list body on commas that are outside quotes/backticks/parentheses.
   // A quote only opens at the start of an item. Returns null when the body is unclear
@@ -69,25 +202,40 @@ function parsePlan(planText, isolateFileScope = false) {
     return items;
   };
 
+  const complain = (msg) => current.parseWarnings.push(`${current.id}: ${msg}`); // about the whole WU
+  const warn = (msg) => { // about the current line
+    complain(msg);
+    warnedAt.add(at);
+  };
+  // `deps` or `file scope` alone as a file_scope item: a field whose list follows, or a file of that name?
+  const isBareField = (v) => {
+    const name = plainText(v).replace(LEAD, '');
+    if (/^file[ -]?scopes?$/i.test(name)) return true;
+    const next = lines.slice(at + 1).find((l) => l.trim() !== '') || '';
+    return DEPS_HEADER.test(name) && ID_ITEM.test(plainText(next).replace(LEAD, ''));
+  };
   const add = (key, raw) => {
     const v = unquote(stripNote(raw));
     if (!v) return false;
     if (key === 'deps') {
       if (!idRe.test(v)) {
-        current.parseWarnings.push(`${current.id}: deps value "${v}" is not a work-unit id (WU-...); it was NOT read.`);
+        warn(`deps value "${v}" is not a work-unit id (WU-...); it was NOT read.`);
         return false;
       }
       current.deps.push(v);
+    } else if (!PATH.test(v.split(/\s/)[0].replace(/[:,]$/, '')) // a path may carry a note: `b.ts (new: form)`
+      && (/(?:^|[\s["'`(])WU-|:[*_`]*(?:\s|$)|\s[=[]/.test(v) || isBareField(v))) {
+      warn(`file_scope value "${v}" is a work-unit id or a "name: value" line, not a path; it was NOT read.`);
+      return false;
     } else {
       current.fileScope.push(path.posix.normalize(v)); // `./a.ts` === `a.ts`
     }
     return true;
   };
-  const warn = (msg) => current.parseWarnings.push(`${current.id}: ${msg}`);
 
   const closeList = () => {
     if (listKey === 'deps' && listCount === 0) {
-      warn('deps header has no readable items, so the WU would be scheduled without its dependencies.');
+      complain('deps header has no readable items, so the WU would be scheduled without its dependencies.');
     }
     listKey = null;
     listCount = 0;
@@ -99,14 +247,20 @@ function parsePlan(planText, isolateFileScope = false) {
     closeList();
     // `file_scope: []` is a deliberate declaration; a missing/bare/unreadable field is not.
     if (current.fileScope.length === 0 && !current.scopeDeclaredEmpty) {
-      warn('file_scope is missing, empty, or unreadable — ' +
+      complain('file_scope is missing, empty, or unreadable — ' +
         'scope-conflict detection cannot protect this WU; declare its paths (or write `file_scope: []`).');
+    } else {
+      for (const { path: p, text } of current.statedPaths) {
+        if (current.fileScope.some((s) => s === p || s.startsWith(`${p} `))) continue; // also `b.ts (note)`
+        complain(`"${text}": ${p} was NOT read; list it under \`- file_scope:\`.`);
+      }
     }
     wus.push(current);
     current = null;
   };
 
-  for (const line of lines) {
+  for (at = 0; at < lines.length; at += 1) {
+    const line = lines[at];
     // Fenced code blocks are skipped whole (their `#`/`##`/`- deps:` lines are not plan text).
     const f = line.match(fenceRe);
     if (fence) {
@@ -120,21 +274,47 @@ function parsePlan(planText, isolateFileScope = false) {
     const h = line.match(headerRe);
     if (h) {
       pushCurrent();
-      current = { id: h[1], deps: [], fileScope: [], parseWarnings: [], scopeDeclaredEmpty: false };
+      current = { id: h[1], deps: [], fileScope: [], parseWarnings: [], scopeDeclaredEmpty: false, fields: new Set(), statedPaths: [] };
       listKey = null;
       listCount = 0;
       listIndent = null;
+      open = null;
+      section = null;
+      table = null;
+      maybeHeader = null;
+      collect(line.slice(h[0].length), [current], true);
       continue;
     }
+    // A heading that starts with a unit id is a header that was not read. Without a separator behind
+    // the id, or without `#`, the line is only one if the fields of another unit follow.
+    const level = line.match(/^\s{0,3}(#{0,6})/)[1].length;
+    const named = plainText(line).replace(LEAD, '').match(unitNameRe);
+    if (level) maybeHeader = null;
+    if (level && level <= 3) section = DEPS_HEADING.test(line) ? 'deps' : ORDER_HEADING.test(line) ? 'order' : null;
+    if (named && level && /^(?:$|[:.)–—-])/.test(named[2])) oddHeaders.push({ id: named[1], text: line.trim() });
+    else if (named && (level || (/^\S/.test(line) && named[2].startsWith(':')))) maybeHeader = { id: named[1], text: line.trim() };
     if (sectionRe.test(line)) { pushCurrent(); continue; }
-    if (!current) continue;
 
     const field = line.match(fieldRe);
+    const key = field && field[1].toLowerCase();
+    if (field && maybeHeader && (!current || current.fields.has(key))) {
+      oddHeaders.push(maybeHeader);
+      maybeHeader = null;
+    }
+    observe(line);
+    if (!current) continue;
+
     if (field) {
       closeList();
-      const key = field[1].toLowerCase();
       const value = stripNote(field[2]);
-      const bracket = value.match(/^\[(.*)\]\s*(?:\(.*\))?$/);
+      current.fields.add(key);
+      // Below an inline value nothing is read any more; below a header the list itself is.
+      open = key === 'deps' || value !== '' ? key : null;
+      const bracket = value.match(/^\[(.*)\]\s*((?:\(.*\))?)$/);
+      if (key === 'file_scope' && bracket && /\][\s,;|]+[\w*` -]+[:=]\s*\[/.test(bracket[1])) {
+        warn(`file_scope value "${value}" also holds another field; write one field per line — it was NOT read.`);
+        continue;
+      }
       const parts = bracket ? splitInline(bracket[1]) : null;
       if (value === '') {
         listKey = key; // multiline list follows
@@ -142,6 +322,8 @@ function parsePlan(planText, isolateFileScope = false) {
         let n = 0;
         for (const raw of parts) if (add(key, raw)) n += 1;
         if (n === 0 && key === 'file_scope' && parts.every((p) => !p.trim())) current.scopeDeclaredEmpty = true;
+        const note = key === 'deps' && plainText(bracket[2]).match(NOTE_IDS);
+        if (note) state([current], idsIn(note[1]), true);
       } else if (key === 'deps' && /^(none|n\/a|—|–|-)$/i.test(value)) {
         // an explicit "no dependencies" spelling
       } else if (bracket) {
@@ -175,6 +357,8 @@ function parsePlan(planText, isolateFileScope = false) {
       // certainly the intended first item written without indentation: warn, never read it.
       if (listCount === 0 && /^[-*]\s/.test(line) && !anyFieldRe.test(line)) {
         warn(`unindented item "${line.trim()}" after the ${listKey} header was NOT read; indent list items under the field.`);
+      } else if (listCount > 0 && listKey === 'file_scope' && /^[-*+]\s+["'`]?[^\s:]*(?:\/[^\s:]*|\.\w+)["'`]?\s*$/.test(line)) {
+        warn(`unindented item "${line.trim()}" after the ${listKey} list was NOT read; indent it like the items above.`);
       }
       closeList();
     }
@@ -186,7 +370,35 @@ function parsePlan(planText, isolateFileScope = false) {
   }
   pushCurrent();
 
+  // Compare every stated dependency with the ones that were read. Only units of this plan count, and
+  // an order that already holds through other units is fine. Words (not field notation) about a unit
+  // that itself waits for this one cannot mean a dependency of this one.
+  const byId = new Map(wus.map((w) => [canonId(w.id), w]));
+  const waitsFor = buildReachability(wus.map((w) => ({ id: canonId(w.id), deps: w.deps.map(canonId) })));
+  const reported = new Set();
+  for (const { subjects, ids, firm, loose, at: n, text } of stated) {
+    if (warnedAt.has(n)) continue;
+    for (const subject of subjects) for (const id of ids) {
+      const unit = typeof subject === 'string' ? byId.get(subject) : subject;
+      const target = byId.get(id);
+      if (!unit || !target) continue;
+      // A `deps` field answers looser wording, and the first unit of a plan needs no such field.
+      if (loose && (unit.fields.has('deps') || unit === wus[0])) continue;
+      const own = canonId(unit.id);
+      if (own === id || waitsFor(own, id) || (!firm && waitsFor(id, own)) || reported.has(`${own} ${id}`)) continue;
+      reported.add(`${own} ${id}`);
+      unit.parseWarnings.push(`${unit.id}: "${text}" states a dependency on ${target.id} that is missing from its deps; ` +
+        `write \`- deps: [${[...unit.deps, target.id].join(', ')}]\` (or reword the line).`);
+    }
+  }
+
   const parseWarnings = wus.flatMap((w) => w.parseWarnings);
+  for (const { id, text } of oddHeaders) {
+    // A heading about a WU that was read (a note, a review log) is ordinary text.
+    if (byId.has(canonId(id))) continue;
+    const name = id.toUpperCase().replace(/^WU[-_ ]?/, 'WU-');
+    parseWarnings.push(`${name}: header "${text}" is not readable (use \`### ${name}: title\`), so this WU was NOT read.`);
+  }
   // A fence still open at the end swallowed everything after it: say so (also with zero WUs read).
   if (fence) parseWarnings.push(`unterminated code fence (${fence}): the text after it was NOT read.`);
   return { wus, warnings: [...parseWarnings, ...computePlanWarnings(wus, isolateFileScope)] };

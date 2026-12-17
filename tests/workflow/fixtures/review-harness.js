@@ -13,6 +13,16 @@ process.env.HOME = path.join(SANDBOX, 'home');
 fs.mkdirSync(process.env.HOME);
 process.on('exit', () => fs.rmSync(SANDBOX, { recursive: true, force: true }));
 
+/** Writes ~/.telar/models.json of the sandbox; text is written as it is, null removes the file. */
+function userSettings(value) {
+  const file = path.join(process.env.HOME, '.telar/models.json');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  if (value === null) fs.rmSync(file, { force: true });
+  else fs.writeFileSync(file, typeof value === 'string' ? value : JSON.stringify(value));
+}
+const ALL_ON = { providers: { codex: { enabled: true }, gemini: { enabled: true } } };
+userSettings(ALL_ON);
+
 const TIMING = { requestMs: 8000, interruptMs: 300, graceMs: 300, quotaMs: 4000, minTimeoutSec: 0 };
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -44,8 +54,10 @@ const PROVIDERS = {
 
 let count = 0;
 
-/** A repository with one commit, one modified file and one new file. No paid Gemini plan is verified yet, hence gemini-free. */
-function project({ permissions = ['codex', 'gemini-free'], ignored = true } = {}) {
+const ALLOW_ALL = { allow: { codex: ['read'], gemini: ['read'] }, allowFreePlan: ['gemini'] };
+
+/** A repository with one commit, one modified file and one new file. `settings` is its .tl-telar/models.json. */
+function project({ settings = ALLOW_ALL, ignored = true } = {}) {
   count += 1;
   const dir = path.join(SANDBOX, `repo-${count}`);
   const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: dir, encoding: 'utf8' });
@@ -62,7 +74,7 @@ function project({ permissions = ['codex', 'gemini-free'], ignored = true } = {}
   write('src/a.js', 'const a = 1;\nconst b = 3;\nmodule.exports = a - b;\n');
   write('src/new.js', 'exports.fresh = true;\n');
   write('.tl-telar/intent.md', 'Subtract instead of add.\n');
-  if (permissions) write('.tl-telar/models.json', JSON.stringify({ external_review: permissions }));
+  if (settings) write('.tl-telar/models.json', JSON.stringify(settings));
   return { dir, git, write, log: path.join(SANDBOX, `log-${count}.ndjson`) };
 }
 
@@ -95,23 +107,24 @@ async function run(repo, provider, scenario = {}, options = {}, timing = {}) {
   };
 }
 
-/** Runs a review in its own process and sends SIGTERM once the fake has logged a matching event. */
-async function signalled(repo, provider, scenario, isReady) {
+/** Runs a review in its own process and sends a signal once the fake has logged a matching event during this run. */
+async function signalled(repo, provider, scenario, isReady, { signal = 'SIGTERM', options = firstRun(provider) } = {}) {
+  const before = readEvents(repo.log).length;
   const script = `require(${JSON.stringify(require.resolve('../../../scripts/tl-telar-model-review'))})
-    .review(${JSON.stringify({ cwd: repo.dir, timeout: 60, ...firstRun(provider) })}, ${JSON.stringify({ command: command(repo, provider, scenario), timing: TIMING })})
+    .review(${JSON.stringify({ cwd: repo.dir, timeout: 60, ...options })},${JSON.stringify({ command: command(repo, provider, scenario), timing: TIMING })})
     .then((result) => console.log(JSON.stringify(result)));`;
   const child = spawn(process.execPath, ['-e', script], { stdio: ['ignore', 'pipe', 'inherit'] });
   let output = '';
   child.stdout.on('data', (data) => { output += data; });
   const closed = new Promise((resolve) => child.on('close', resolve));
-  while (child.exitCode === null && !readEvents(repo.log).some(isReady)) await sleep(50);
-  child.kill('SIGTERM');
+  while (child.exitCode === null && !readEvents(repo.log).slice(before).some(isReady)) await sleep(50);
+  child.kill(signal);
   await closed;
-  return { output: JSON.parse(output) };
+  return { output: output ? JSON.parse(output) : null }; // null after SIGKILL
 }
 
 const finding = (extra = {}) => ({
   file: 'src/a.js', line: 3, quote: 'module.exports = a - b;', problem: 'p', trigger_scenario: 't', severity: 'high', confidence: 'high', ...extra,
 });
 
-module.exports = { PROVIDERS, TIMING, SANDBOX, project, run, signalled, command, finding, readEvents, readRecord, assertNoProcesses, sleep };
+module.exports = { PROVIDERS, TIMING, SANDBOX, ALL_ON, ALLOW_ALL, userSettings, project, run, signalled, command, finding, readEvents, readRecord, assertNoProcesses, sleep };

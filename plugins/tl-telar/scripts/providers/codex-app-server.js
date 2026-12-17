@@ -46,6 +46,7 @@ function decline(method) {
 class CodexAppServer {
   static minTimeoutSec = 0;
   static packageInPrompt = false;
+  static defaultProgram = () => 'codex';
 
   constructor({ command, cwd, deadline, timing }) {
     this.options = { cwd, deadline, timing };
@@ -57,6 +58,7 @@ class CodexAppServer {
   async preflight() {
     this.rpc = new StdioRpc(this.command, {
       ...this.options,
+      env: ['CODEX_HOME'],
       classify: (error, method) => classify(error.data?.codexErrorInfo, method.startsWith('turn/') ? 'turn_failed' : 'unavailable'),
       onRequest: (method) => { this.activity.declinedRequests.push(method); return decline(method); },
       onNotification: (method, params) => this.onNotification(method, params),
@@ -67,6 +69,7 @@ class CodexAppServer {
     const { account } = await this.rpc.request('account/read', {});
     if (!account) throw new ReviewError('auth', 'Codex is not signed in');
     if (account.type !== 'chatgpt') throw new ReviewError('paid_route_blocked', `Codex uses a ${account.type} sign-in, not a ChatGPT subscription`);
+    this.activity.plan = account.planType ?? null;
     const quota = await this.quota();
     const models = await this.models();
 
@@ -75,7 +78,7 @@ class CodexAppServer {
     if (usesCustomEndpoint(config)) throw new ReviewError('paid_route_blocked', 'Codex is configured with a custom model provider or endpoint');
     const servers = Object.keys(config.mcp_servers || {}).map((name) => [`mcp_servers.${name}.enabled`, false]);
     this.config = { ...LEAN_CONFIG, ...Object.fromEntries(servers) };
-    return { quota, models };
+    return { route: 'subscription', quota, models }; // a ChatGPT sign-in and OpenAI's own endpoint, both checked above
   }
 
   async quota(ms) {

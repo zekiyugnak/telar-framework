@@ -1,458 +1,290 @@
 #!/bin/bash
-# codex.sh — OpenAI Codex CLI adapter for external-tools
+# codex.sh — Codex adapter for external-tools: a thin bridge to Telar's shared model runner.
 #
-# Adapted from dsifry/metaswarm (MIT, (c) 2026 Dave Sifry). See THIRD_PARTY_NOTICES.md.
+# Command line and JSON envelope follow dsifry/metaswarm (MIT, (c) 2026 Dave Sifry). See THIRD_PARTY_NOTICES.md.
 #
-# Commands:
-#   health     Preflight check: binary exists, version, auth status
-#   implement  Write code on a worktree branch via Codex full-auto mode
-#   review     Review code changes (read-only sandbox) against a rubric/spec
+# Reviews go through scripts/tl-telar-model-review.js: Codex App Server, ChatGPT subscription only,
+# and only with the owner's settings (~/.telar/models.json and <project>/.tl-telar/models.json).
+# No API key is used or handed on. Codex does not write code here.
+#
+# gemini.sh sources this file, because its reviews take the same way.
 #
 # Usage:
-#   codex.sh health
-#   codex.sh implement --worktree <path> --prompt-file <path> [--attempt N] [--timeout S] [--context-dir <dir>]
-#   codex.sh review   --worktree <path> --rubric-file <path> --spec-file <path> [--attempt N] [--timeout S]
+#   codex.sh health   [--worktree <path>] [--model <name>] [--reasoning-effort E]
+#   codex.sh review   --worktree <path> --rubric-file <path> --spec-file <path> [--base <commit>] [--paths <path>]...
+#                     [--risk-tier trivial|standard|critical] [--model M] [--reasoning-effort E] [--attempt N] [--timeout S]
 
 set -euo pipefail
 
-# ---------------------------------------------------------------------------
-# Source shared helpers
-# ---------------------------------------------------------------------------
-source "$(cd "$(dirname "$0")" && pwd)/_common.sh"
+BRIDGE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$BRIDGE_DIR/_common.sh"
+source "$BRIDGE_DIR/_telar.sh"
 
-# ---------------------------------------------------------------------------
-# Constants
-# ---------------------------------------------------------------------------
 TOOL_NAME="codex"
-TOOL_CMD="codex"
-# Reporting fallback only. The adapter does NOT force a model: when external-tools.yaml
-# adapters.codex.model is blank, no --model is passed and Codex uses the user's
-# ~/.codex/config.toml default (e.g. their top model + reasoning effort). --model /
-# --reasoning-effort override it only when explicitly set.
-DEFAULT_MODEL="config-default"
 
-# build_model_args — translate parsed XT_MODEL / XT_REASONING_EFFORT into codex CLI
-# flags. Blank => omit the flag => respect ~/.codex/config.toml. Sets the global
-# array CODEX_MODEL_FLAGS and updates DEFAULT_MODEL to the effective reporting label.
-build_model_args() {
-  CODEX_MODEL_FLAGS=()
-  if [[ -n "${XT_MODEL:-}" ]]; then
-    CODEX_MODEL_FLAGS+=(--model "$XT_MODEL")
-    DEFAULT_MODEL="$XT_MODEL"
-  fi
-  if [[ -n "${XT_REASONING_EFFORT:-}" ]]; then
-    # codex reads model_reasoning_effort (minimal|low|medium|high) from config.toml;
-    # -c overrides it per-invocation. Quotes are required (TOML string value).
-    CODEX_MODEL_FLAGS+=(-c "model_reasoning_effort=\"$XT_REASONING_EFFORT\"")
-    DEFAULT_MODEL="${DEFAULT_MODEL} (effort=${XT_REASONING_EFFORT})"
-  fi
+# Runs the bridge program below with a minimal environment. Arguments: <mode> <mode arguments...>
+run_bridge() {
+  local name keep=()
+  for name in HOME PATH USER LOGNAME SHELL TMPDIR LANG LC_ALL LC_CTYPE TERM SSL_CERT_FILE SSL_CERT_DIR CODEX_HOME; do
+    if [[ -n "${!name:-}" ]]; then keep+=("$name=${!name}"); fi
+  done
+  env -i "${keep[@]}" node - "$TELAR_SCRIPTS" "$TOOL_NAME" "$@" <<'EOF'
+'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+
+const [scripts, tool, mode, worktree, requestedModel, ...rest] = process.argv.slice(2);
+const load = (name) => require(path.join(scripts, name));
+const { git, gitRoot, requireLocal, inputError } = load('tl-telar-review-package.js');
+const { loadModels, resolveRole, providerProblem } = load('tl-telar-models.js');
+const { probeProvider, installedProgram, resolveModel } = load('tl-telar-model-run.js');
+const { openReview, readNamedText } = load('tl-telar-external-review.js');
+const { families, providers } = load('../resources/models/catalog.json');
+
+const MAX_TIMEOUT_SEC = 540; // the limit of the shared review
+const TEMP_DIR = '.tl-telar/temp';
+const RISKS = { trivial: 'small', standard: 'normal', critical: 'risky' };
+const FIXES = {
+  auth: { codex: 'run `codex login` and choose the ChatGPT sign-in', gemini: 'start ~/.local/bin/agy once and sign in with the Google account' }[tool],
+  unavailable: `check that the program is installed, or set providers.${tool}.program in ~/.telar/models.json`,
+};
+const asProblem = (error) => ({ errorClass: error.errorClass ?? 'unavailable', message: error.message });
+
+/** The configured model as a family of this provider. The account's newest version of it is used, so a version number is ignored. */
+function chooseFamily(models) {
+  const known = Object.keys(families).filter((name) => families[name].provider === tool);
+  const asked = known.find((name) => name === requestedModel || new RegExp(families[name].pattern).test(requestedModel));
+  const family = asked ?? resolveRole(models, 'reviewer').candidates.find(({ provider }) => provider === tool)?.family ?? known[0];
+  const ignored = requestedModel && !asked;
+  return { family, notes: ignored ? [`adapters.${tool}.model "${requestedModel}" is not a family that Telar knows for ${tool}; ${family} is used`] : [] };
+}
+
+/** Both are needed inside the repository and must never become part of the change under review. */
+function checkLocalState(root) {
+  for (const dir of ['.tl-telar/runs', TEMP_DIR]) {
+    try { requireLocal(root, `${dir}/x`); }
+    catch { throw inputError(`git must ignore ${dir}/; add this line to .gitignore: ${dir}/`); }
+  }
+}
+
+/** probeProvider keeps the efforts of the models to itself, so this listens to the preflight that it makes. */
+function listenToPreflight() {
+  const { prototype } = load(`providers/${providers[tool].adapter}.js`);
+  const { preflight } = prototype;
+  const heard = { models: [] };
+  prototype.preflight = async function listen() {
+    const answer = await preflight.call(this);
+    heard.models = answer.models;
+    return answer;
+  };
+  return heard;
+}
+
+/** Why a review with this effort would stop, although everything else is ready; undefined when it would not. */
+function effortProblem(offered, models, family, requested) {
+  const effort = requested || resolveRole(models, 'reviewer', { choice: { family } }).candidates[0].effort;
+  const resolve = (value) => resolveModel(offered, { family: { ...families[family], name: family }, effort: value });
+  try { resolve(effort); return undefined; }
+  catch (error) {
+    const works = (value) => { try { return Boolean(resolve(value)); } catch { return false; } };
+    const efforts = [...new Set(offered.flatMap((model) => model.efforts))].filter(works);
+    return { ...asProblem(error), fix: efforts.length ? `set adapters.${tool}.reasoning_effort in .tl-telar/external-tools.yaml to one of: ${efforts.join(', ')}` : `set adapters.${tool}.model to a family that the account offers` };
+  }
+}
+
+async function health() {
+  const [effort] = rest;
+  let root = null;
+  try { root = gitRoot(worktree); } catch { /* without a repository there is no project permission */ }
+  const models = loadModels(root);
+  const { family, notes } = chooseFamily(models);
+  let problem = providerProblem(models, tool, 'read');
+  let seen = {};
+  try { if (!problem) checkLocalState(root); } catch (error) { problem = asProblem(error); }
+  if (!problem) {
+    const heard = listenToPreflight();
+    seen = await probeProvider(tool, models, { command: installedProgram });
+    problem = seen.problem ?? effortProblem(heard.models, models, family, effort);
+  }
+  const { reservePercent } = models.providers[tool];
+  const used = Math.max(0, ...(seen.quota?.windows ?? []).map(({ usedPercent }) => usedPercent).filter(Number.isFinite));
+  if (!problem && used >= reservePercent) notes.push(`${used}% of the quota is used; from ${reservePercent}% on only critical work units are reviewed`);
+  if (seen.unproven) notes.push(seen.unproven);
+  const warnings = [...models.warnings, ...notes];
+  return {
+    tool, status: problem ? 'unavailable' : 'ready', version: 'n/a', auth_valid: Boolean(seen.plan), model: seen.models?.[family] ?? family,
+    ...(seen.plan && { plan: seen.plan }),
+    ...(problem && { reason: `${problem.errorClass}: ${problem.message}`, fix: problem.fix ?? FIXES[problem.errorClass] ?? problem.message }),
+    ...(warnings.length && { warnings }),
+  };
+}
+
+/** The shared review accepts only the rubrics that Telar ships, named from the plugin root. */
+function rubricName(file) {
+  const plugin = fs.realpathSync(path.dirname(scripts));
+  const found = [path.resolve(plugin, file), path.resolve(file)].find((name) => fs.existsSync(name));
+  const name = found && path.relative(plugin, fs.realpathSync(found)).split(path.sep).join('/');
+  if (!name?.startsWith('resources/rubrics/')) throw inputError(`--rubric-file must be one of Telar's rubrics below resources/rubrics/: ${file}`);
+  return name;
+}
+
+const describe = ({ file, line, quote, problem, trigger_scenario: scenario, severity, confidence, evidence }) => ({
+  file, line, classification: evidence === 'quoted' && ['critical', 'high'].includes(severity) ? 'BLOCKING' : 'WARNING',
+  description: `${problem} ${scenario}`, severity, confidence, evidence, quote,
+});
+
+/**
+ * The shared review reports findings and no verdict, so the verdict is made here: FAIL for a critical or high
+ * finding whose quote really is at that line, PASS for a finished review of everything that was asked for.
+ * Anything else is a review that was not done, which is never a PASS.
+ */
+function judge(result) {
+  const issues = (result.findings ?? []).map(describe);
+  if (result.status !== 'ok') return { errorType: result.errorClass ?? 'turn_failed', issues, summary: result.error };
+  const blocking = issues.filter(({ classification }) => classification === 'BLOCKING').length;
+  if (blocking) return { verdict: 'FAIL', issues, summary: `${blocking} verified critical or high finding(s)` };
+  const unseen = [...result.omitted, ...result.notReviewed];
+  if (unseen.length) return { errorType: 'review_incomplete', issues, summary: `the reviewer could not see: ${unseen.map((entry) => `${entry.path} (${entry.reason})`).join(', ')}` };
+  return { verdict: 'PASS', issues, summary: issues.length ? 'no verified critical or high finding; read the warnings' : 'nothing reported' };
+}
+
+async function review() {
+  const [rubricFile, specFile, attempt, timeout, effort, riskTier, requestedBase, ...requestedPaths] = rest;
+  const started = Date.now();
+  let root;
+  let temp;
+  let result;
+  let base = null;
+  let notes = [];
+  let family = null;
+  try {
+    root = gitRoot(worktree);
+    checkLocalState(root);
+    if (!Object.hasOwn(RISKS, riskTier)) throw inputError(`--risk-tier must be one of: ${Object.keys(RISKS).join(', ')}`);
+    ({ family, notes } = chooseFamily(loadModels(root)));
+    const rubrics = [rubricName(rubricFile)];
+    const change = openReview(root, { base: requestedBase, paths: requestedPaths });
+    const { paths } = change;
+    ({ base } = change);
+    notes.push(...change.warnings);
+    // The spec may be anywhere, but the shared review reads it from the repository. So the text that was checked is copied there.
+    const spec = readNamedText(root, specFile, 'the spec');
+    fs.mkdirSync(path.join(root, TEMP_DIR), { recursive: true });
+    temp = fs.mkdtempSync(path.join(root, TEMP_DIR, 'spec-'));
+    const intent = path.join(temp, 'spec.md');
+    fs.writeFileSync(intent, spec, { mode: 0o600 });
+    result = await load('tl-telar-model-review.js').review({
+      cwd: root, base, intent: path.relative(root, intent), risk: RISKS[riskTier], family, effort: effort || undefined,
+      paths, rubrics, timeout: Math.min(Number(timeout), MAX_TIMEOUT_SEC),
+    }, { command: installedProgram });
+  } catch (error) { result = { status: 'error', ...asProblem(error), error: error.message }; }
+  finally { if (temp) fs.rmSync(temp, { recursive: true, force: true }); }
+
+  const { errorType = null, verdict, issues, summary } = judge(result);
+  const inGit = (...args) => { try { return git(root, args).trim(); } catch { return ''; } };
+  return {
+    schema_version: '1', tool, command: 'review', model: result.model?.resolved ?? family ?? 'unknown', attempt: Number(attempt) || 1,
+    exit_code: errorType ? (errorType === 'timeout' ? 124 : 1) : 0,
+    branch: root ? inGit('rev-parse', '--abbrev-ref', 'HEAD') : '', git_sha: root ? inGit('rev-parse', 'HEAD') : '', base,
+    files_changed: [], diff_stats: { additions: 0, deletions: 0 }, duration_seconds: Math.round((Date.now() - started) / 1000),
+    cost: { input_tokens: result.tokens?.input ?? 0, output_tokens: result.tokens?.output ?? 0 },
+    // parse-verdict reads the verdict from here. Without one, error_type says why the review was not done.
+    // verdict_by tells it that Telar and not a model wrote the log, so that "unverified" in it can be believed.
+    verdict_by: 'telar',
+    raw_log: JSON.stringify({
+      ...(verdict ? { verdict } : { not_done: errorType }), issues, summary, run_id: result.runId ?? null,
+      not_requested: result.notRequested ?? [], warnings: [...notes, ...(result.warnings ?? [])], ...(result.fallback && { fallback: result.fallback }),
+    }),
+    error_type: errorType,
+  };
+}
+
+(mode === 'health' ? health() : review()).then((answer) => {
+  process.stdout.write(`${JSON.stringify(answer, null, 2)}\n`);
+  if (answer.exit_code) process.exitCode = 1;
+});
+EOF
 }
 
 # ===========================================================================
-# health — Preflight check
+# health — can this project get a review from this provider, and if not, what is missing
 # ===========================================================================
-cmd_health() {
-  local status="ready"
-  local version="unknown"
-  local auth_valid=false
-
-  # Check if codex binary exists
-  if ! command -v "$TOOL_CMD" >/dev/null 2>&1; then
-    printf '{"tool":"%s","status":"unavailable","version":"not_installed","auth_valid":false,"model":"%s"}\n' \
-      "$TOOL_NAME" "$DEFAULT_MODEL"
-    return 0
-  fi
-
-  # Get version
-  version="$("$TOOL_CMD" --version 2>/dev/null || printf 'unknown')"
-  # Trim whitespace
-  version="$(printf '%s' "$version" | tr -d '\n' | xargs)"
-
-  # Check auth: try `codex login status` first, then fall back to env vars
-  if "$TOOL_CMD" login status >/dev/null 2>&1; then
-    auth_valid=true
-  elif [[ -n "${OPENAI_API_KEY:-}" || -n "${CODEX_API_KEY:-}" ]]; then
-    auth_valid=true
-  fi
-
-  if [[ "$auth_valid" == "false" ]]; then
-    status="unavailable"
-  fi
-
-  # Emit JSON — use jq if available for proper escaping, else manual
-  if command -v jq >/dev/null 2>&1; then
-    jq -n \
-      --arg tool "$TOOL_NAME" \
-      --arg status "$status" \
-      --arg version "$version" \
-      --argjson auth_valid "$auth_valid" \
-      --arg model "$DEFAULT_MODEL" \
-      '{tool: $tool, status: $status, version: $version, auth_valid: $auth_valid, model: $model}'
-  else
-    printf '{"tool":"%s","status":"%s","version":"%s","auth_valid":%s,"model":"%s"}\n' \
-      "$TOOL_NAME" "$status" "$version" "$auth_valid" "$DEFAULT_MODEL"
-  fi
-}
-
-# ===========================================================================
-# implement — Write code on a worktree branch
-# ===========================================================================
-cmd_implement() {
+bridge_health() {
   parse_args "$@"
-  build_model_args
-
-  # Validate required arguments
-  if [[ -z "$XT_WORKTREE" ]]; then
-    printf 'Error: --worktree is required for implement\n' >&2
-    return 1
+  local answer
+  answer="$(run_bridge health "${XT_WORKTREE:-$PWD}" "$XT_MODEL" "$XT_REASONING_EFFORT" 2>/dev/null)" || true
+  if [[ -z "$answer" ]]; then
+    answer="{\"tool\":\"$TOOL_NAME\",\"status\":\"unavailable\",\"version\":\"n/a\",\"auth_valid\":false,\"model\":\"unknown\",\"reason\":\"unavailable: the shared runner did not start\",\"fix\":\"check that node is installed\"}"
   fi
-  if [[ -z "$XT_PROMPT_FILE" ]]; then
-    printf 'Error: --prompt-file is required for implement\n' >&2
-    return 1
-  fi
-  if [[ ! -d "$XT_WORKTREE" ]]; then
-    printf 'Error: worktree directory does not exist: %s\n' "$XT_WORKTREE" >&2
-    return 1
-  fi
-  if [[ ! -f "$XT_PROMPT_FILE" ]]; then
-    printf 'Error: prompt file does not exist: %s\n' "$XT_PROMPT_FILE" >&2
-    return 1
-  fi
-
-  # Create secure tmp dir for capturing output
-  local tmp_dir
-  tmp_dir="$(create_secure_tmp)"
-  local stdout_file="${tmp_dir}/stdout.jsonl"
-  local stderr_file="${tmp_dir}/stderr.log"
-
-  # Read prompt file content
-  local prompt_content
-  prompt_content="$(cat "$XT_PROMPT_FILE")"
-
-  # Record start time
-  local start_time
-  start_time="$(date +%s)"
-
-  # Invoke codex with minimal environment
-  local exit_code=0
-  safe_invoke "$XT_TIMEOUT" "$stdout_file" "$stderr_file" \
-    env -i \
-      HOME="$HOME" \
-      PATH="$PATH" \
-      OPENAI_API_KEY="${OPENAI_API_KEY:-}" \
-      CODEX_API_KEY="${CODEX_API_KEY:-}" \
-    "$TOOL_CMD" exec ${CODEX_MODEL_FLAGS[@]+"${CODEX_MODEL_FLAGS[@]}"} --full-auto --json -C "$XT_WORKTREE" "$prompt_content" \
-    || exit_code=$?
-
-  # Calculate duration
-  local end_time
-  end_time="$(date +%s)"
-  local duration=$(( end_time - start_time ))
-
-  # Save raw output to LOG_DIR
-  mkdir -p "$LOG_DIR"
-  local session_id
-  session_id="${TOOL_NAME}-implement-$(date +%Y%m%dT%H%M%S)-$$"
-  local raw_log_file="${LOG_DIR}/${session_id}.jsonl"
-  if [[ -f "$stdout_file" ]]; then
-    cp "$stdout_file" "$raw_log_file"
-  fi
-
-  # Handle error
-  if [[ "$exit_code" -ne 0 ]]; then
-    local error_type
-    error_type="$(classify_error "$exit_code" "$stderr_file")"
-
-    # Log and emit error
-    local error_json
-    error_json="$(emit_error \
-      "$TOOL_NAME" \
-      "implement" \
-      "$DEFAULT_MODEL" \
-      "$XT_ATTEMPT" \
-      "$exit_code" \
-      "$stderr_file" \
-      "$duration" \
-      "$raw_log_file")"
-    log_session "$error_json"
-    printf '%s\n' "$error_json"
-
-    # Cleanup tmp
-    rm -rf "$tmp_dir"
-    return 1
-  fi
-
-  # Success path: stage and commit all changes in worktree
-  local branch=""
-  local git_sha=""
-
-  if [[ -d "$XT_WORKTREE" ]]; then
-    # Stage all changes
-    git -C "$XT_WORKTREE" add -A 2>/dev/null || true
-
-    # Check if there are changes to commit
-    if ! git -C "$XT_WORKTREE" diff --cached --quiet 2>/dev/null; then
-      git -C "$XT_WORKTREE" commit -m "feat: codex implement (attempt ${XT_ATTEMPT})" \
-        --author="Codex CLI <codex@openai.com>" \
-        >/dev/null 2>&1 || true
-    fi
-
-    # Verify scope (revert out-of-scope changes if context_dir is set)
-    if [[ -n "$XT_CONTEXT_DIR" ]]; then
-      if ! verify_scope "$XT_WORKTREE" "$XT_CONTEXT_DIR"; then
-        # Re-commit after reverting out-of-scope files
-        git -C "$XT_WORKTREE" add -A 2>/dev/null || true
-        if ! git -C "$XT_WORKTREE" diff --cached --quiet 2>/dev/null; then
-          git -C "$XT_WORKTREE" commit -m "fix: revert out-of-scope changes" \
-            --author="Codex CLI <codex@openai.com>" \
-            >/dev/null 2>&1 || true
-        fi
-      fi
-    fi
-
-    # Capture branch and SHA
-    branch="$(git -C "$XT_WORKTREE" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
-    git_sha="$(git -C "$XT_WORKTREE" rev-parse HEAD 2>/dev/null || true)"
-  fi
-
-  # Extract cost/stats
-  local cost_json
-  cost_json="$(extract_cost_codex "$stdout_file")"
-
-  local files_changed_json
-  files_changed_json="$(get_changed_files "$XT_WORKTREE")"
-
-  local diff_stats_json
-  diff_stats_json="$(get_diff_stats "$XT_WORKTREE")"
-
-  # Emit structured output
-  local result_json
-  result_json="$(emit_json \
-    "$TOOL_NAME" \
-    "implement" \
-    "$DEFAULT_MODEL" \
-    "$XT_ATTEMPT" \
-    "$exit_code" \
-    "$branch" \
-    "$git_sha" \
-    "$files_changed_json" \
-    "$diff_stats_json" \
-    "$duration" \
-    "$cost_json" \
-    "$raw_log_file")"
-
-  log_session "$result_json"
-  printf '%s\n' "$result_json"
-
-  # Cleanup tmp
-  rm -rf "$tmp_dir"
+  printf '%s\n' "$answer"
 }
 
 # ===========================================================================
-# review — Review code changes (read-only)
+# review — read-only review of the change in a worktree
 # ===========================================================================
-cmd_review() {
+bridge_review() {
   parse_args "$@"
-  build_model_args
+  local prev="" arg risk_tier="standard" base="" paths=()
+  for arg in "$@"; do
+    case "$prev" in
+      --base) base="$arg" ;;
+      --paths) paths+=("$arg") ;;
+      --risk-tier) risk_tier="$arg" ;;
+    esac
+    prev="$arg"
+  done
 
-  # Validate required arguments
-  if [[ -z "$XT_WORKTREE" ]]; then
-    printf 'Error: --worktree is required for review\n' >&2
-    return 1
-  fi
-  if [[ -z "$XT_RUBRIC_FILE" ]]; then
-    printf 'Error: --rubric-file is required for review\n' >&2
-    return 1
-  fi
-  if [[ -z "$XT_SPEC_FILE" ]]; then
-    printf 'Error: --spec-file is required for review\n' >&2
-    return 1
-  fi
-  if [[ ! -d "$XT_WORKTREE" ]]; then
-    printf 'Error: worktree directory does not exist: %s\n' "$XT_WORKTREE" >&2
-    return 1
-  fi
-  if [[ ! -f "$XT_RUBRIC_FILE" ]]; then
-    printf 'Error: rubric file does not exist: %s\n' "$XT_RUBRIC_FILE" >&2
-    return 1
-  fi
-  if [[ ! -f "$XT_SPEC_FILE" ]]; then
-    printf 'Error: spec file does not exist: %s\n' "$XT_SPEC_FILE" >&2
-    return 1
-  fi
+  [[ -n "$XT_WORKTREE" ]]    || { printf 'Error: --worktree is required for review\n' >&2; return 1; }
+  [[ -n "$XT_RUBRIC_FILE" ]] || { printf 'Error: --rubric-file is required for review\n' >&2; return 1; }
+  [[ -n "$XT_SPEC_FILE" ]]   || { printf 'Error: --spec-file is required for review\n' >&2; return 1; }
+  [[ -d "$XT_WORKTREE" ]]    || { printf 'Error: worktree directory does not exist: %s\n' "$XT_WORKTREE" >&2; return 1; }
+  [[ -f "$XT_SPEC_FILE" ]]   || { printf 'Error: spec file does not exist: %s\n' "$XT_SPEC_FILE" >&2; return 1; }
 
-  # Create secure tmp dir
-  local tmp_dir
+  local tmp_dir envelope exit_code=0
   tmp_dir="$(create_secure_tmp)"
-  local stdout_file="${tmp_dir}/stdout.jsonl"
-  local stderr_file="${tmp_dir}/stderr.log"
-
-  # Build review prompt from git diff + rubric + spec
-  local diff_content
-  diff_content="$(git -C "$XT_WORKTREE" diff HEAD 2>/dev/null || true)"
-  if [[ -z "$diff_content" ]]; then
-    # If no unstaged diff, try staged diff or diff against parent
-    diff_content="$(git -C "$XT_WORKTREE" diff HEAD~1 HEAD 2>/dev/null || true)"
+  envelope="$(run_bridge review "$XT_WORKTREE" "$XT_MODEL" "$XT_RUBRIC_FILE" "$XT_SPEC_FILE" "$XT_ATTEMPT" "$XT_TIMEOUT" \
+    "$XT_REASONING_EFFORT" "$risk_tier" "$base" ${paths[@]+"${paths[@]}"} 2>"$tmp_dir/stderr.log")" || exit_code=$?
+  if [[ -z "$envelope" ]]; then
+    [[ "$exit_code" -ne 0 ]] || exit_code=1
+    envelope="$(emit_error "$TOOL_NAME" "review" "unknown" "$XT_ATTEMPT" "$exit_code" "$tmp_dir/stderr.log" 0)"
   fi
-
-  local rubric_content
-  rubric_content="$(cat "$XT_RUBRIC_FILE")"
-
-  local spec_content
-  spec_content="$(cat "$XT_SPEC_FILE")"
-
-  local review_prompt
-  review_prompt="$(cat <<'PROMPT_TEMPLATE'
-You are a code reviewer. Review the following code changes against the provided rubric and specification.
-
-## Git Diff
-PROMPT_TEMPLATE
-)"
-  review_prompt+=$'\n```diff\n'"${diff_content}"$'\n```\n'
-  review_prompt+=$'\n## Review Rubric\n'"${rubric_content}"$'\n'
-  review_prompt+=$'\n## Specification\n'"${spec_content}"$'\n'
-  review_prompt+="$(cat <<'PROMPT_FOOTER'
-
-## Instructions
-1. Evaluate each criterion in the rubric against the diff and spec.
-2. For each finding, provide:
-   - Verdict: PASS or FAIL
-   - Classification: BLOCKING or WARNING
-   - Citation: file:line reference(s)
-   - Explanation: why the finding was made
-3. At the end, provide an overall verdict: PASS or FAIL.
-   - FAIL if any BLOCKING issue is found.
-   - PASS if only WARNING issues or no issues.
-4. Output your review as structured JSON with keys: "verdict", "findings" (array), "summary".
-PROMPT_FOOTER
-)"
-
-  # Record start time
-  local start_time
-  start_time="$(date +%s)"
-
-  # Invoke codex in read-only sandbox mode
-  local exit_code=0
-  safe_invoke "$XT_TIMEOUT" "$stdout_file" "$stderr_file" \
-    env -i \
-      HOME="$HOME" \
-      PATH="$PATH" \
-      OPENAI_API_KEY="${OPENAI_API_KEY:-}" \
-      CODEX_API_KEY="${CODEX_API_KEY:-}" \
-    "$TOOL_CMD" exec ${CODEX_MODEL_FLAGS[@]+"${CODEX_MODEL_FLAGS[@]}"} --sandbox read-only --json -C "$XT_WORKTREE" "$review_prompt" \
-    || exit_code=$?
-
-  # Calculate duration
-  local end_time
-  end_time="$(date +%s)"
-  local duration=$(( end_time - start_time ))
-
-  # Save raw output to LOG_DIR
-  mkdir -p "$LOG_DIR"
-  local session_id
-  session_id="${TOOL_NAME}-review-$(date +%Y%m%dT%H%M%S)-$$"
-  local raw_log_file="${LOG_DIR}/${session_id}.jsonl"
-  if [[ -f "$stdout_file" ]]; then
-    cp "$stdout_file" "$raw_log_file"
-  fi
-
-  # Handle error
-  if [[ "$exit_code" -ne 0 ]]; then
-    local error_json
-    error_json="$(emit_error \
-      "$TOOL_NAME" \
-      "review" \
-      "$DEFAULT_MODEL" \
-      "$XT_ATTEMPT" \
-      "$exit_code" \
-      "$stderr_file" \
-      "$duration" \
-      "$raw_log_file")"
-    log_session "$error_json"
-    printf '%s\n' "$error_json"
-
-    # Cleanup tmp
-    rm -rf "$tmp_dir"
-    return 1
-  fi
-
-  # Extract cost
-  local cost_json
-  cost_json="$(extract_cost_codex "$stdout_file")"
-
-  # For review, capture branch/sha for context but no file changes expected
-  local branch=""
-  local git_sha=""
-  if [[ -d "$XT_WORKTREE" ]]; then
-    branch="$(git -C "$XT_WORKTREE" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
-    git_sha="$(git -C "$XT_WORKTREE" rev-parse HEAD 2>/dev/null || true)"
-  fi
-
-  # Emit structured output
-  local result_json
-  result_json="$(emit_json \
-    "$TOOL_NAME" \
-    "review" \
-    "$DEFAULT_MODEL" \
-    "$XT_ATTEMPT" \
-    "$exit_code" \
-    "$branch" \
-    "$git_sha" \
-    "[]" \
-    '{"additions": 0, "deletions": 0}' \
-    "$duration" \
-    "$cost_json" \
-    "$raw_log_file")"
-
-  log_session "$result_json"
-  printf '%s\n' "$result_json"
-
-  # Cleanup tmp
   rm -rf "$tmp_dir"
+  log_session "$envelope"
+  printf '%s\n' "$envelope"
+  [[ "$exit_code" -eq 0 ]] || return 1
 }
 
 # ===========================================================================
-# Command dispatch
+# Command dispatch (skipped when gemini.sh or a test sources this file)
 # ===========================================================================
+if [[ "${BASH_SOURCE[0]}" != "${0}" ]]; then
+  return 0
+fi
+
 command="${1:-}"
 shift || true
 
 case "$command" in
-  health)
-    cmd_health
-    ;;
+  health) bridge_health "$@" ;;
+  review) bridge_review "$@" ;;
   implement)
-    cmd_implement "$@"
-    ;;
-  review)
-    cmd_review "$@"
+    printf '{"error_type":"implement_not_supported","tool":"codex","detail":"Codex does not write code through external-tools; let Claude implement this work unit","fallback":"claude"}\n'
+    exit 1
     ;;
   *)
     cat >&2 <<USAGE
-Usage: $(basename "$0") <command> [options]
+Usage: $(basename "$0") <health|review> [options]
 
-Commands:
-  health      Check if Codex CLI is installed, authenticated, and ready
-  implement   Run Codex in full-auto mode on a worktree to implement changes
-  review      Run Codex in read-only sandbox to review code changes
-
-Options (implement):
-  --worktree <path>       Path to the git worktree (required)
-  --prompt-file <path>    Path to the prompt file (required)
-  --attempt <N>           Attempt number (default: 1)
-  --timeout <seconds>     Timeout in seconds (default: 300)
-  --context-dir <dir>     Restrict changes to this directory
-
-Options (review):
-  --worktree <path>       Path to the git worktree (required)
-  --rubric-file <path>    Path to the review rubric file (required)
-  --spec-file <path>      Path to the specification file (required)
-  --attempt <N>           Attempt number (default: 1)
-  --timeout <seconds>     Timeout in seconds (default: 300)
-
-Environment variables:
-  OPENAI_API_KEY          OpenAI API key for authentication
-  CODEX_API_KEY           Codex-specific API key (alternative)
+Codex review through Telar's shared runner (App Server, ChatGPT subscription, no API key).
+  --worktree <path>       Git worktree with the change (required for review)
+  --rubric-file <path>    One of Telar's rubrics below resources/rubrics/ (required for review)
+  --spec-file <path>      What the change is for (required for review)
+  --base <commit>         Where the change started; without it only uncommitted work can be reviewed
+  --paths <path>          Review only this file or directory of the repository; repeatable
+  --risk-tier <tier>      trivial, standard (default) or critical; critical may use the quota reserve
+  --model <name>          Model family or a versioned name of it; the newest version of the family is used
+  --reasoning-effort <e>  Default: the effort that the settings give the family
+  --timeout <seconds>     Default 300, at most 540; --attempt <N>
 USAGE
     exit 1
     ;;

@@ -1,6 +1,6 @@
 ---
 name: "mobile-screen-builder"
-description: "Orchestrates the iterative construction of mobile screens and multi-screen flows, from specification through scaffolding, navigation wiring, and simulator verification."
+description: "Builds complete mobile screens and flows from a spec - scaffolding, navigation wiring, simulator check. Use to implement a whole mobile screen; web pages go to web-screen-builder."
 source_type: "agent"
 source_file: "agents/mobile-screen-builder.md"
 ---

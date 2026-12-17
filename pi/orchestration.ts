@@ -8,11 +8,21 @@ export type Unit = {
   data_contracts: string[]; edge_cases: string[]; test_plan: string[]; risk_tier: 'trivial' | 'standard' | 'critical';
 };
 export type Plan = { design: string; units: Unit[] };
+// What the checkout looked like when the run started: its commit and the state of every file that
+// already differed from it. Tells a change made during the run from one that was there before.
+// `unknown`: the checkpoint of an earlier version had no such record, so nothing is known about
+// the files until the final stage has settled them. `unreviewed`: sensitive files the user
+// accepted without a passed Security review; they are named at COMMIT-READY. `rejected`: the
+// versions of such files that a review rejected, separated by spaces.
+export type Origin = { head: string | null; files: Record<string, string>; unknown?: true; unreviewed?: string[]; rejected?: Record<string, string> };
 export type RunState = {
   request: string; plan: Plan; phase: 'design' | 'plan' | 'approve' | 'implement' | 'validate' | 'review' | 'final' | 'complete';
   completed: string[]; current?: string; testArgv: string[]; primary: string; counterpart: string;
   architect?: string; verifier?: string;
+  acceptedReviewer?: string; // a counterpart other than Opus that the user confirmed for this run
   riskRaised?: string[]; // transient: tiers raised to critical when the plan was parsed (shown once, not persisted)
+  repaired?: string[]; // finished units the final stage must review again (files changed or tier raised since); cleared only by a passing review
+  origin?: Origin;
   verification?: { contractId: string; pendingCandidate?: string; attempts: { candidate: string; status: 'PASS' | 'FAIL' | 'BLOCKED'; attemptId?: string }[] };
 };
 export const maxFileBytes = 24 * 1024;
@@ -20,6 +30,8 @@ export const maxFileBytes = 24 * 1024;
 export function unitReviewers(unit: Unit, model: string): { role: string; rubric: string }[] {
   return resolveRoster(unit.file_scope, 'web', { riskTier: unit.risk_tier, reviewerModel: model }).reviewers;
 }
+
+export function sensitivePath(path: string): boolean { return classify([path], 'web').hasSensitive; }
 
 export function scopedPath(path: string): boolean {
   return path.length <= 240 && path.split('/').every(part => /^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(part)
@@ -49,7 +61,7 @@ export function parsePlan(value: unknown, raised?: string[]): Plan {
       || !strings(u.test_plan) || !u.test_plan.length || (u.risk_tier !== 'trivial' && u.risk_tier !== 'standard' && u.risk_tier !== 'critical')) {
       throw new Error('Invalid work unit: require exact safe paths, contracts, edge cases, tests, and a risk tier.');
     }
-    let risk_tier = u.risk_tier;
+    let risk_tier: Unit['risk_tier'] = u.risk_tier;
     if (risk_tier !== 'critical' && classify(u.file_scope, 'web').hasSensitive) {
       raised?.push(`${u.id}: risk_tier ${risk_tier} → critical (sensitive path in file_scope)`);
       risk_tier = 'critical';
@@ -84,7 +96,7 @@ export function parseState(value: unknown): RunState {
   if (!record(value) || typeof value.request !== 'string' || !value.request.trim() || value.request.length > 8192
     || !strings(value.testArgv) || !value.testArgv.length || !strings(value.completed)
     || !line(value.primary) || !line(value.counterpart) || (value.architect !== undefined && !line(value.architect))
-    || (value.verifier !== undefined && !line(value.verifier)) || !['design', 'plan', 'approve', 'implement', 'validate', 'review', 'final', 'complete'].includes(String(value.phase))) {
+    || (value.verifier !== undefined && !line(value.verifier)) || (value.acceptedReviewer !== undefined && !line(value.acceptedReviewer)) || !['design', 'plan', 'approve', 'implement', 'validate', 'review', 'final', 'complete'].includes(String(value.phase))) {
     throw new Error('Invalid Pi orchestration checkpoint.');
   }
   const raised: string[] = [];
@@ -108,6 +120,22 @@ export function parseState(value: unknown): RunState {
       || !byId.get(state.current)?.deps.every(dep => seen.has(dep))))
     || (['design', 'plan', 'approve'].includes(state.phase) && seen.size)
     || (['final', 'complete'].includes(state.phase) && seen.size !== byId.size)) throw new Error('Invalid checkpoint phase.');
+  // Earlier versions accepted final-stage repairs without a review and left no trace of it, so
+  // a checkpoint they paused in the final stage has every unit reviewed again.
+  if (state.repaired === undefined && state.phase === 'final') state.repaired = [...state.completed];
+  if (state.repaired !== undefined && (!strings(state.repaired) || new Set(state.repaired).size !== state.repaired.length
+    || state.repaired.some(id => !seen.has(id)) || (state.repaired.length && state.phase === 'complete'))) throw new Error('Invalid repaired work units in the checkpoint.');
+  // A finished unit whose tier is raised only now was reviewed by the smaller roster of an earlier
+  // version. The raised tier is saved with the plan, so this mark is the only trace of it.
+  const saved = (value.plan as Plan).units;
+  const grown = state.phase === 'complete' ? [] : state.completed.filter(id =>
+    saved.find(u => u.id === id)!.risk_tier !== byId.get(id)!.risk_tier);
+  if (grown.length) state.repaired = [...new Set([...state.repaired ?? [], ...grown])];
+  if (state.origin !== undefined && (!record(state.origin) || !(state.origin.head === null || /^[a-f0-9]{40,64}$/.test(String(state.origin.head)))
+    || !record(state.origin.files) || Object.values(state.origin.files).some(v => typeof v !== 'string')
+    || (state.origin.unknown !== undefined && state.origin.unknown !== true)
+    || (state.origin.rejected !== undefined && (!record(state.origin.rejected) || Object.values(state.origin.rejected).some(v => typeof v !== 'string')))
+    || (state.origin.unreviewed !== undefined && (!Array.isArray(state.origin.unreviewed) || state.origin.unreviewed.some(v => typeof v !== 'string'))))) throw new Error('Invalid start record in the checkpoint.');
   return state;
 }
 
@@ -122,7 +150,7 @@ export async function advance(state: RunState, io: Operations): Promise<void> {
       case 'plan': await io.planReview(); state.phase = 'approve'; break;
       case 'approve': await io.approve(); state.phase = 'implement'; break;
       case 'implement': {
-        if (state.completed.length === state.plan.units.length) { state.phase = 'final'; break; }
+        if (state.completed.length === state.plan.units.length) { state.phase = 'final'; state.repaired ??= []; break; }
         const { ready } = computeReadiness({ wus: schedulerUnits(state.plan),
           statusOf: (id: string) => state.completed.includes(id) ? 'COMPLETE' : 'PENDING', maxParallel: 1 });
         if (!state.current && !ready.length) throw new Error('No dependency-ready work unit.');
@@ -134,7 +162,11 @@ export async function advance(state: RunState, io: Operations): Promise<void> {
       }
       case 'validate': await io.validate(state.current!); state.phase = 'review'; break;
       case 'review': await io.review(state.current!); state.completed.push(state.current!); delete state.current; state.phase = 'implement'; break;
-      case 'final': await io.final(); state.phase = 'complete'; break;
+      case 'final':
+        await io.final();
+        if (state.repaired?.length) throw new Error(`${state.repaired.join(', ')} must pass review again.`);
+        state.phase = 'complete';
+        break;
     }
     await io.persist();
   }

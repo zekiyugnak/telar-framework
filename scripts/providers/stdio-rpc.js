@@ -8,8 +8,15 @@
 const { spawn } = require('node:child_process');
 const path = require('node:path');
 
-const ENV_ALLOWED = /^(PATH|HOME|USER|LOGNAME|SHELL|TMPDIR|LANG|LC_\w+|TERM|CODEX_HOME|SSL_CERT_FILE|SSL_CERT_DIR)$/;
-const childEnv = () => Object.fromEntries(Object.entries(process.env).filter(([name]) => ENV_ALLOWED.test(name)));
+const ENV_ALLOWED = /^(PATH|HOME|USER|LOGNAME|SHELL|TMPDIR|LANG|LC_\w+|TERM|SSL_CERT_FILE|SSL_CERT_DIR)$/;
+const CREDENTIAL = /KEY|TOKEN|SECRET|PASSW|CREDENTIAL|AUTH/i;
+
+/** `extra` names the variables that only this provider needs. Telar never hands on a key, so asking for one is an error. */
+function childEnv(extra = []) {
+  const credential = extra.find((name) => CREDENTIAL.test(name));
+  if (credential) throw new ReviewError('paid_route_blocked', `a provider must not receive ${credential}`);
+  return Object.fromEntries(Object.entries(process.env).filter(([name]) => ENV_ALLOWED.test(name) || extra.includes(name)));
+}
 
 // E-mail addresses, prefixed account ids and UUIDs that server messages may carry.
 const PRIVATE_ID = /[\w.+%-]+@[\w-]+\.[\w.-]+|\b(?:user|org|acct|account|proj)[-_]\w[\w-]*|\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/gi;
@@ -26,16 +33,22 @@ class ReviewError extends Error {
   }
 }
 
-/** Ends a whole process group. Every provider process is started as the leader of its own group. */
+/**
+ * Ends a whole process group. Every provider process is started as the leader of its own group.
+ *
+ * Known limit: a process that started a session of its own is in another group and can outlive the run.
+ * It cannot be found reliably. Its parent may have ended already, then nothing connects it to this run,
+ * macOS has no way to ask for such descendants, and a guess could end a program of the user.
+ */
 function signalGroup(child, signal) {
   if (child.pid === undefined) return;
   try { process.kill(-child.pid, signal); } catch { /* the group is already gone */ }
 }
 
-/** Runs a short command to its end and returns { status, stdout, error }. Nothing it started survives. */
-function capture(command, { cwd, ms, abort }) {
+/** Runs a short command to its end and returns { status, stdout, error }. Nothing in its process group survives. */
+function capture(command, { cwd, ms, abort, env }) {
   if (abort.aborted) return Promise.resolve({ status: null, stdout: '' });
-  const child = spawn(command[0], command.slice(1), { cwd, env: childEnv(), stdio: ['ignore', 'pipe', 'ignore'], detached: true });
+  const child = spawn(command[0], command.slice(1), { cwd, env: childEnv(env), stdio: ['ignore', 'pipe', 'ignore'], detached: true });
   const end = () => signalGroup(child, 'SIGKILL');
   const timer = setTimeout(end, ms);
   abort.addEventListener('abort', end);
@@ -61,7 +74,8 @@ function capture(command, { cwd, ms, abort }) {
 class StdioRpc {
   /**
    * @param command  program and arguments
-   * @param options  cwd, deadline (ms epoch), timing, envelope (fields added to every message),
+   * @param options  cwd, deadline (ms epoch), timing, env (names of extra environment variables to
+   *                 pass on), envelope (fields added to every message),
    *                 classify(error, method) -> error class, onNotification(method, params),
    *                 onRequest(method, params) -> { result } or { error }
    */
@@ -72,7 +86,7 @@ class StdioRpc {
     this.failure = new Promise((_, reject) => { this.fail = reject; });
     this.failure.catch(() => {});
     // Its own process group, so that ending it also ends helpers started by a wrapper script.
-    this.child = spawn(command[0], command.slice(1), { cwd: this.cwd, env: childEnv(), stdio: ['pipe', 'pipe', 'ignore'], detached: true });
+    this.child = spawn(command[0], command.slice(1), { cwd: this.cwd, env: childEnv(this.env), stdio: ['pipe', 'pipe', 'ignore'], detached: true });
     this.exited = new Promise((resolve) => this.child.once('exit', resolve));
     this.child.on('error', (error) => this.fail(new ReviewError('unavailable', `cannot run ${path.basename(command[0])}: ${error.code}`)));
     const ended = () => this.fail(new ReviewError('unavailable', 'the provider process ended unexpectedly'));

@@ -1,8 +1,8 @@
 'use strict';
 /**
- * Decides what an external reviewer may see: the owner's project settings, the secret checks, and
- * the review package (intent, patch, files). When something is doubtful it is not sent, and the
- * package says what was left out. Used by tl-telar-model-review.js and tl-telar-review-select.js.
+ * Decides what an external reviewer may see: the secret checks and the review package (intent, patch,
+ * files). When something is doubtful it is not sent, and the package says what was left out. Also
+ * holds the git helpers that tl-telar-models.js and tl-telar-model-run.js share.
  */
 
 const { spawnSync } = require('node:child_process');
@@ -11,7 +11,6 @@ const path = require('node:path');
 const { ReviewError } = require('./providers/stdio-rpc');
 
 const GIT_TIMEOUT_MS = 30_000;
-const SETTINGS = '.tl-telar/models.json';
 
 const inputError = (message) => new ReviewError('input_error', message);
 // File systems that ignore case also open some other Unicode spellings of a name.
@@ -19,9 +18,12 @@ const fold = (name) => name.normalize('NFKC').toLowerCase();
 
 // --- Repository ------------------------------------------------------------------------------------
 
+/** GIT_* variables can name another repository, index or configuration, and so change what counts as tracked or ignored. */
+const gitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)));
+
 function git(root, args, { literal = true } = {}) {
   const out = spawnSync('git', [...(literal ? ['--literal-pathspecs'] : []), '-c', 'core.fsmonitor=false', ...args],
-    { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], timeout: GIT_TIMEOUT_MS, killSignal: 'SIGKILL' });
+    { cwd: root, env: gitEnv(), encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], timeout: GIT_TIMEOUT_MS, killSignal: 'SIGKILL' });
   if (out.error || out.status !== 0) throw inputError(`git ${args[0]} failed: ${out.error ? out.error.code : out.stderr.split('\n')[0]}`);
   return out.stdout;
 }
@@ -46,14 +48,6 @@ function requireLocal(root, name) {
   // Also another spelling of the same file, and a submodule or link in place of a parent directory.
   const provides = (tracked) => `${fold(name)}/`.startsWith(`${fold(tracked)}/`);
   if (git(root, ['ls-files', '-z']).split('\0').filter(Boolean).some(provides)) throw inputError(`${name} is tracked by git`);
-}
-
-/** The owner's settings for this project. A file that the repository itself could provide counts as absent. */
-function readProjectSettings(root) {
-  try {
-    requireLocal(root, SETTINGS);
-    return JSON.parse(readRegular(root, SETTINGS).toString('utf8')) || {};
-  } catch { return {}; }
 }
 
 // --- Paths and file content ------------------------------------------------------------------------
@@ -113,8 +107,23 @@ function omissionReason(root, name) {
 const SECRET_NAMES = [
   /^\.env/, /\.env$/, /^(\.npmrc|[._]netrc|\.pypirc|\.ssh|\.aws|key\.properties)$/, /^credentials(\.json)?$/, /^secrets(\..+)?$/,
   /^service[-_]?account.*\.json$/, /^(google-services\.json|googleservice-info\.plist)$/, /^id_(rsa|dsa|ecdsa|ed25519)/, /\.(pem|key|p12|pfx|jks|keystore)$/,
+  // prod.env.local, backup.env.bak; not app.env.ts, which is source code and goes through the content check.
+  /\.env\.(?!([\w-]+\.)*([cm]?[jt]sx?|vue|svelte|py|rb|php|go|rs|java|kt|swift|dart|cs)$)/,
+  /^\.dev\.vars/, /^(local\.settings|application_default_credentials|credentials\.tfrc)\.json$/, /firebase-adminsdk.*\.json$/,
+  /\.tfvars(\.json)?$/, /\.tfstate(\.|$)/, /^(\.git-credentials|\.pgpass|pgpass\.conf|\.my\.cnf|\.htpasswd|\.vault-token|\.?vault[-_]pass(word)?(\.txt)?|\.terraformrc|\.s3cfg|\.boto)$/,
+  /^(kubeconfig|\.gnupg)$/, /\.(ppk|kdbx)$/, /^keystore\.properties$/,
 ];
-const NOT_SECRET = /^\.env\.(example|sample|template)$/;
+// Matched against the whole folded path: credential files whose name or directory alone is ordinary, such as
+// locales/en/auth.json or .docker/nginx.conf.
+const SECRET_PATHS = [
+  // Composer in the root of the project; Codex, Playwright and others in a hidden directory.
+  /^auth\.json$/, /(^|\/)(\.[^/]+|composer|opencode)\/auth\.json$/,
+  /(^|\/)\.docker\/config\.json$/,
+  /(^|\/)\.kube\/(config([-_.][^/]*)?(\/|$)|([^/]+\/)*[^/]*(kubeconfig[^/]*|\.config)$)/,
+  /(^|\/)\.azure\/([^/]+\/)*(accesstokens\.json|azureprofile\.json|msal_[^/]*\.(json|bin)|service_principal_entries\.(json|bin))$/,
+  /(^|\/)\.gcloud\/([^/]+\/)*[^/]+\.(json|db)$/,
+];
+const NOT_SECRET = /^([\w-]*\.env|\.dev\.vars)\.(example|sample|template)$/;
 
 // Private keys and tokens with a well-known prefix only. This is not a general secret scanner.
 const SECRET_TEXT = [
@@ -139,15 +148,25 @@ function isServiceRoleToken(payload) {
   } catch { return false; }
 }
 
+/** By the name alone: the content is never read for this, so the message must not sound as if a secret was found. */
 function checkSecretName(name) {
-  if (fold(name).split('/').some((part) => !NOT_SECRET.test(part) && SECRET_NAMES.some((pattern) => pattern.test(part)))) throw new ReviewError('secret_blocked', name);
+  const folded = fold(name);
+  const blocked = folded.split('/').some((part) => !NOT_SECRET.test(part) && SECRET_NAMES.some((pattern) => pattern.test(part)))
+    || SECRET_PATHS.some((pattern) => pattern.test(folded));
+  if (blocked) throw new ReviewError('secret_blocked', `${name}. The file NAME matches a rule for secret files; its content was not read`);
 }
 
-/** git-crypt and transcrypt files are plain text in the working tree, but the repository marks them as secret. */
+/**
+ * A git filter such as git-crypt, sops or age keeps a file encrypted in the repository while it is plain
+ * text in the working tree. The name of a filter is free, so every one except Git LFS counts.
+ * `value` is the filter attribute as `git check-attr` prints it.
+ */
+const isSecretFilter = (value) => !['unspecified', 'unset', 'set', 'lfs'].includes(value);
+
 function checkEncrypted(root, names) {
   const fields = git(root, ['check-attr', '-z', 'filter', '--', ...names], { literal: false }).split('\0'); // path, attribute, value, ...
-  const found = fields.findIndex((value, i) => i % 3 === 2 && /crypt/i.test(value));
-  if (found !== -1) throw new ReviewError('secret_blocked', `${fields[found - 2]} (encrypted by git)`);
+  const found = fields.findIndex((value, i) => i % 3 === 2 && isSecretFilter(value));
+  if (found !== -1) throw new ReviewError('secret_blocked', `${fields[found - 2]} (the git filter "${fields[found]}" may encrypt it)`);
 }
 
 /** The kind of secret in the text, or null. Never returns the secret itself. */
@@ -244,6 +263,6 @@ function writePackage(dir, { intent, patch, files }) {
 }
 
 module.exports = {
-  inputError, gitRoot, resolveBase, requireLocal, readProjectSettings, checkPath, readRequiredText, decodeText,
-  checkSecretName, checkSecretText, findSecretText, collectPackage, writePackage,
+  inputError, git, gitRoot, resolveBase, requireLocal, checkPath, readRegular, readRequiredText, decodeText,
+  checkSecretName, isSecretFilter, checkEncrypted, checkSecretText, findSecretText, collectPackage, writePackage,
 };

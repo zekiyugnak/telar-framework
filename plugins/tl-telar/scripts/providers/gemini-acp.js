@@ -56,7 +56,8 @@ class GeminiAcp {
     const session = await this.rpc.request('session/new', { cwd: this.options.cwd, mcpServers: [] });
     this.useSession(session.sessionId, session);
     const efforts = this.option('thought_level')?.options.map((option) => option.value) || [];
-    return { quota, models: (this.option('model')?.options || []).map((option) => ({ name: option.value, hidden: false, efforts })) };
+    const models = (this.option('model')?.options || []).map((option) => ({ name: option.value, hidden: false, efforts }));
+    return { route: 'subscription', quota, models }; // checkSettings() ruled out an API provider and credits, and no API key reaches agy
   }
 
   cli(args) {

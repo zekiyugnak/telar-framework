@@ -4,12 +4,27 @@
 #
 # Responsibilities (master design §2.6 / sub-spec 7 acceptance criteria):
 #   1. Parse .tl-telar/external-tools.yaml (real parsing, not LLM prose)
-#   2. Health-check candidate adapters (real-time, no cache)
-#   3. Route per routing.default_implementer + escalation_order
-#   4. Budget preflight: read budget.ledger_file, sum recent USD, compare to per_task/per_session caps
-#   5. Invoke chosen adapter via its documented CLI contract (--worktree, --prompt-file, etc.)
-#   6. Parse adapter JSON envelope; pull cost {input,output}_tokens; compute USD; append to ledger
-#   7. Verdict parser: for review-mode invocations, extract PASS/FAIL from raw_log
+#   2. Decide who may run at all (see "Who may run")
+#   3. Health-check candidate adapters (real-time, no cache)
+#   4. Route per routing.default_implementer + escalation_order
+#   5. Budget for tools that are paid by use: reserve the per_task cap in the ledger if it fits into per_session
+#   6. Invoke chosen adapter via its documented CLI contract (--worktree, --prompt-file, etc.)
+#   7. Parse adapter JSON envelope; pull cost {input,output}_tokens; compute USD; append to ledger, which
+#      corrects the reservation
+#   8. Verdict parser: for review-mode invocations, extract PASS/FAIL from raw_log
+#
+# Who may run. `enabled: true` in the YAML is necessary but never enough, because that file can come from
+# the repository. Which other permission is needed depends on how the tool is paid:
+#   codex, gemini review     the shared runner (subscription only): ~/.telar/models.json turns the provider on,
+#                            <project>/.tl-telar/models.json allows it; the runner checks plan and quota
+#   kimi                     the same two files, plus the owner's declaration "route":"subscription"
+#   claude                   has no settings; the YAML itself must be local, and the CLI must show a subscription
+#   gemini implement, and    PAID BY USE with an API key: the same two files, plus "paidRouteOptIn":true for this
+#   every `type: compat`     one tool in ~/.telar/models.json, and for a compat tool also its "baseUrl" and
+#                            "authEnvVar", equal to the YAML. The YAML must be local, because it holds the budget
+#                            and the prices. Only an explicit --tool starts them, never `auto`.
+#   codex implement          not supported here
+# No API key reaches a child process, except the one key of such an opted-in tool, and only that tool.
 #
 # Usage:
 #   scripts/tl-telar-external-tools.sh dispatch \
@@ -17,7 +32,12 @@
 #     --tool codex|gemini|auto \
 #     --worktree <path> \
 #     [--prompt-file <path> | --rubric-file <path> --spec-file <path>] \
+#     [--base <commit>] [--paths <path>]... [--risk-tier trivial|standard|critical] \
 #     [--attempt N]
+#     --base (review only) is the commit where the work unit started. Without it only uncommitted work can be
+#     reviewed, and a clean working tree is an error.
+#     --paths (review only) limits the review to these files or directories: the work unit's file_scope.
+#     --risk-tier critical lets a Codex or Gemini review use the part of the quota kept for risky work.
 #
 #   scripts/tl-telar-external-tools.sh health
 #     → JSON status of all enabled adapters
@@ -27,7 +47,12 @@
 
 set -euo pipefail
 
-PLUGIN_ROOT="${CLAUDE_PLUGIN_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# From here on no child process inherits a key or token. Only with_paid_key exports one again.
+source "$SCRIPTS_DIR/tl-telar-withhold-keys.sh"
+withhold_keys
+
+PLUGIN_ROOT="${CLAUDE_PLUGIN_ROOT:-$(cd "$SCRIPTS_DIR/.." && pwd)}"
 PROJECT_ROOT="${CLAUDE_PROJECT_DIR:-$PWD}"
 
 # Resolve the Layer A adapters directory across BOTH packaging layouts:
@@ -60,7 +85,7 @@ LEDGER="$PROJECT_ROOT/.tl-telar/context/external-tools-budget.jsonl"
 # parse-verdict) MUST NOT create project state in an un-setup project
 # (§1.1 opt-in invariant + the read-only contract in
 # commands/external-tools-health.md). The ledger directory is created
-# lazily in ledger_append — the only write path.
+# lazily in budget_ledger reserve and ledger_append — the only write paths.
 
 # ---------- Helpers ----------
 
@@ -69,9 +94,31 @@ LEDGER="$PROJECT_ROOT/.tl-telar/context/external-tools-budget.jsonl"
 # crashing on an unbound $2.
 usage_err() {
   echo "ERROR: $1" >&2
-  echo "Usage: tl-telar-external-tools.sh dispatch --task implement|review --worktree <path> [--tool auto|<adapter>] [--prompt-file <path>] [--rubric-file <path>] [--spec-file <path>] [--attempt N]" >&2
+  echo "Usage: tl-telar-external-tools.sh dispatch --task implement|review --worktree <path> [--tool auto|<adapter>] [--prompt-file <path>] [--rubric-file <path>] [--spec-file <path>] [--base <commit>] [--paths <path>]... [--risk-tier trivial|standard|critical] [--attempt N]" >&2
   echo "       tl-telar-external-tools.sh health | budget-status | parse-verdict <envelope-file> | resolve-role [--host <h>] <role> | resolve-host [--host <h>] | resolve-adapters-dir" >&2
   exit 2
+}
+
+# read_pyyaml value|list|keys|json [<key path>] — reads $CONFIG with PyYAML. Paths and keys are arguments and
+# never part of the program, and the current directory is taken off the module path: both can come from a project.
+read_pyyaml() {
+  python3 -c '
+import sys
+sys.path = [p for p in sys.path if p]
+import json, yaml
+config, mode, keys = sys.argv[1], sys.argv[2], sys.argv[3:]
+with open(config) as f:
+    value = yaml.safe_load(f)
+for key in (keys[0].split(".") if keys else []):
+    value = value.get(key) if isinstance(value, dict) else None
+if mode == "json":
+    print(json.dumps(value or {}))
+elif mode == "value":
+    print(str(value).lower() if isinstance(value, bool) else "" if value is None else value)
+elif isinstance(value, list if mode == "list" else dict):
+    for entry in value:
+        print(entry)
+' "$CONFIG" "$@"
 }
 
 # Track parser availability once per process. Health command surfaces this.
@@ -83,7 +130,7 @@ detect_yaml_parser() {
   fi
   if command -v yq >/dev/null 2>&1; then
     PARSER_AVAILABLE="yq"
-  elif command -v python3 >/dev/null 2>&1 && python3 -c "import yaml" 2>/dev/null; then
+  elif command -v python3 >/dev/null 2>&1 && python3 -c 'import sys; sys.path = [p for p in sys.path if p]; import yaml' 2>/dev/null; then
     PARSER_AVAILABLE="python3-yaml"
   else
     PARSER_AVAILABLE="none"
@@ -105,19 +152,13 @@ parse_yaml() {
   parser=$(detect_yaml_parser)
   case "$parser" in
     yq)
-      yq eval ".$1" "$CONFIG" 2>/dev/null | head -1
+      # yq prints "null" for a missing key. Passed on, it would switch off every default, also those of the budget caps.
+      local value
+      value=$(yq eval ".$1" "$CONFIG" 2>/dev/null | head -1) || value=""
+      if [[ "$value" != "null" ]]; then echo "$value"; fi
       ;;
     python3-yaml)
-      python3 -c "
-import yaml, sys
-with open('$CONFIG') as f:
-    data = yaml.safe_load(f)
-keys = '$1'.split('.')
-for k in keys:
-    if data is None: print(''); sys.exit(0)
-    data = data.get(k) if isinstance(data, dict) else None
-print(data if data is not None else '')
-"
+      read_pyyaml value "$1"
       ;;
     none|*)
       # No parser. Return empty; callers will see parser=none via detect_yaml_parser.
@@ -137,17 +178,7 @@ parse_yaml_list() {
       yq eval ".$1[]" "$CONFIG" 2>/dev/null
       ;;
     python3-yaml)
-      python3 -c "
-import yaml, sys
-with open('$CONFIG') as f:
-    data = yaml.safe_load(f)
-cur = data
-for k in '$1'.split('.'):
-    cur = cur.get(k) if isinstance(cur, dict) else None
-    if cur is None: sys.exit(0)
-if isinstance(cur, list):
-    for x in cur: print(x)
-"
+      read_pyyaml list "$1"
       ;;
     none|*)
       return
@@ -166,12 +197,7 @@ routing_json() {
       yq eval -o=json '.routing // {}' "$CONFIG" 2>/dev/null || echo "null"
       ;;
     python3-yaml)
-      python3 -c "
-import yaml, json
-with open('$CONFIG') as f:
-    data = yaml.safe_load(f) or {}
-print(json.dumps(data.get('routing') or {}))
-" 2>/dev/null || echo "null"
+      read_pyyaml json routing 2>/dev/null || echo "null"
       ;;
     none|*)
       echo "null"
@@ -184,6 +210,11 @@ list_adapters() {
   # This is the SINGLE source of the valid external-tool set — no hardcoded
   # codex|gemini list anywhere. A new model is onboarded by adding an
   # `adapters.<name>` block here, with zero dispatcher changes.
+  # A name becomes part of a file path and of a YAML query, so only plain names count.
+  all_adapters | grep -E '^[A-Za-z0-9_-]+$' || true
+}
+
+all_adapters() {
   if [[ ! -f "$CONFIG" ]]; then return; fi
   local parser
   parser=$(detect_yaml_parser)
@@ -192,13 +223,7 @@ list_adapters() {
       yq eval '.adapters | keys | .[]' "$CONFIG" 2>/dev/null
       ;;
     python3-yaml)
-      python3 -c "
-import yaml
-with open('$CONFIG') as f:
-    data = yaml.safe_load(f) or {}
-for k in (data.get('adapters') or {}):
-    print(k)
-"
+      read_pyyaml keys adapters
       ;;
     none|*)
       return
@@ -230,17 +255,178 @@ adapter_script_for() {
   fi
 }
 
+route_of() {
+  # $1 = tool name, $2 = implement|review -> how this call runs and is paid:
+  #   shared | declared | claude | paid | unsupported  (see "Who may run" at the top)
+  if [[ "$(parse_yaml "adapters.$1.type")" == "compat" ]]; then echo paid; return; fi
+  case "$1:$2" in
+    codex:review|gemini:review) echo shared ;;
+    gemini:implement) echo paid ;;
+    kimi:*) echo declared ;;
+    claude:*) echo claude ;;
+    *) echo unsupported ;;
+  esac
+}
+
+check_route() {
+  # $1 = tool, $2 = route, $3 = read|write, $4 = directory whose content is sent, $5 = the YAML when
+  # it decides something, else empty; only for a compat tool also $6 = endpoint and $7 = name of the key variable.
+  # Prints "ok", or an error whose detail names the missing setting.
+  node - "$SCRIPTS_DIR" "$@" <<'EOF'
+'use strict';
+const path = require('node:path');
+const fs = require('node:fs');
+const [scripts, tool, route, access, dir, config, ...endpoint] = process.argv.slice(2);
+
+/** The YAML holds the caps and prices of the paid tools, and is the only switch for Claude. It must not come from the repository. */
+function configProblem({ gitRoot, requireLocal, readRegular }) {
+  const name = '.tl-telar/external-tools.yaml';
+  try {
+    const project = fs.realpathSync(path.dirname(path.dirname(config)));
+    const root = gitRoot(project);
+    const file = path.join(path.relative(root, project), name);
+    requireLocal(root, file);
+    if (readRegular(root, file)) return undefined;
+  } catch { /* the same answer */ }
+  return { errorClass: 'config_not_local', message: `${tool} does not run on the word of a file that the repository can provide: git must ignore and not track ${name}; add it to .gitignore and run: git rm --cached ${name}` };
+}
+
+/** For tools that are paid by use: the owner's opt-in, which for a compat tool names the endpoint and the key variable, and the project's permission. */
+function paidProblem({ files: { user, project }, providers, paidTools, allow }) {
+  const isCompat = endpoint.length > 0;
+  const [baseUrl, authEnvVar] = endpoint;
+  const settings = { ...providers, ...paidTools }[tool];
+  const blocked = (why) => {
+    // A name or password in the address is not shown; the settings refuse such an address anyway.
+    const shown = isCompat && { baseUrl: baseUrl.replace(/\/\/[^/?#]*@/, '//'), authEnvVar };
+    const line = JSON.stringify({ providers: { [tool]: { enabled: true, paidRouteOptIn: true, ...shown } } });
+    return { errorClass: 'paid_route_blocked', message: `${tool} is paid by use with an API key here and stays off: ${why}. It only runs when the owner opts in for this one tool in ${user.name} with ${line}` };
+  };
+  if (user.broken || user.ignored) return blocked(`${user.name} does not count, because ${user.broken || user.ignored}`);
+  if (settings?.invalid) return blocked(`${settings.invalid} is not valid`);
+  if (!settings?.enabled || !settings.paidRouteOptIn) return blocked('there is no opt-in');
+  if (isCompat && !(baseUrl && baseUrl === settings.baseUrl && authEnvVar && authEnvVar === settings.authEnvVar)) {
+    return blocked('the opt-in does not name exactly this endpoint and this key variable (base_url and auth_env_var of the adapter)');
+  }
+  if (project.broken || project.ignored) return { errorClass: 'not_permitted', message: `${project.name} does not count, because ${project.broken || project.ignored}` };
+  if (!allow[tool]?.includes(access)) {
+    return { errorClass: 'not_permitted', message: `${tool} has no "${access}" permission for this project; the owner can allow it in ${project.name}, which git must ignore, with {"allow":{"${tool}":["${access}"]}}` };
+  }
+  return undefined;
+}
+
+function findProblem() {
+  const repository = require(path.join(scripts, 'tl-telar-review-package.js'));
+  const { loadModels, providerProblem } = require(path.join(scripts, 'tl-telar-models.js'));
+  const local = config ? configProblem(repository) : undefined;
+  if (local || route === 'claude') return local;
+  const models = loadModels(repository.gitRoot(dir));
+  return route === 'paid' ? paidProblem(models) : providerProblem(models, tool, access);
+}
+
+let problem;
+try { problem = findProblem(); } catch (error) { problem = { errorClass: error.errorClass ?? 'settings_unreadable', message: error.message }; }
+process.stdout.write(problem ? JSON.stringify({ error_type: problem.errorClass, detail: problem.message, tool, fallback: 'claude' }) : 'ok');
+EOF
+}
+
+route_problem() {
+  # $1 = tool, $2 = implement|review, $3 = directory. Prints nothing when the tool may run, else
+  # {"error_type","detail","tool","fallback"}. Without a clear "ok" the tool does not run.
+  local tool="$1" task="$2" dir="$3" route access=read config="" answer endpoint=()
+  route=$(route_of "$tool" "$task")
+  if [[ "$route" == "unsupported" ]]; then
+    echo "{\"error_type\":\"${task}_not_supported\",\"detail\":\"$tool cannot $task through external-tools; let Claude do it\",\"tool\":\"$tool\",\"fallback\":\"claude\"}"
+    return
+  fi
+  if [[ "$task" == "implement" ]]; then access=write; fi
+  if [[ "$route" == "claude" || "$route" == "paid" ]]; then config="$CONFIG"; fi
+  if [[ "$(parse_yaml "adapters.$tool.type")" == "compat" ]]; then
+    endpoint=("$(parse_yaml "adapters.$tool.base_url")" "$(parse_yaml "adapters.$tool.auth_env_var")")
+  fi
+  answer=$(check_route "$tool" "$route" "$access" "$dir" "$config" ${endpoint[@]+"${endpoint[@]}"} 2>/dev/null) || answer=""
+  if [[ "$answer" == "ok" ]]; then return; fi
+  if [[ -z "$answer" ]]; then answer="{\"error_type\":\"settings_unreadable\",\"detail\":\"the model settings could not be checked\",\"tool\":\"$tool\",\"fallback\":\"claude\"}"; fi
+  echo "$answer"
+}
+
+cmd_check_paid_route() {
+  # For the adapters, which can be started directly, without dispatch. --route says how the call is paid: `paid`
+  # (the default; a compat tool also gives --base-url and --auth-env-var) or `declared` (Kimi's own login).
+  # Exit 0 when the owner's settings allow it, else the error JSON and exit 5. Does not read the YAML.
+  local tool="" task="" worktree="" route=paid access=read answer compat="" base_url="" auth_env_var="" endpoint=()
+  while [[ $# -ge 2 ]]; do
+    case "$1" in
+      --tool) tool="$2" ;;
+      --task) task="$2" ;;
+      --worktree) worktree="$2" ;;
+      --route) route="$2" ;;
+      --base-url) compat=yes; base_url="$2" ;;
+      --auth-env-var) compat=yes; auth_env_var="$2" ;;
+      *) usage_err "unknown flag: $1" ;;
+    esac
+    shift 2
+  done
+  [[ "$tool" =~ ^[A-Za-z0-9_-]+$ && -n "$worktree" ]] || usage_err "check-paid-route requires --tool, --task and --worktree"
+  [[ "$route" == "paid" || "$route" == "declared" ]] || usage_err "invalid --route value: $route (allowed: paid, declared)"
+  if [[ "$task" != "review" ]]; then access=write; fi
+  if [[ -n "$compat" ]]; then endpoint=("$base_url" "$auth_env_var"); fi
+  answer=$(check_route "$tool" "$route" "$access" "$worktree" "" ${endpoint[@]+"${endpoint[@]}"} 2>/dev/null) || answer=""
+  if [[ "$answer" == "ok" ]]; then return 0; fi
+  if [[ -z "$answer" ]]; then answer="{\"error_type\":\"settings_unreadable\",\"tool\":\"$tool\",\"fallback\":\"claude\"}"; fi
+  printf '%s\n' "$answer"
+  return 5
+}
+
+with_paid_key() {
+  # $1 = tool, $2 = route, then a command. Exports the one key of a paid tool for this command only.
+  # Call it only after route_problem printed nothing. Exactly one plain variable name counts; with anything
+  # else no key is exported, and the adapter stops because it has none.
+  local tool="$1" route="$2" name=""; shift 2
+  if [[ "$route" == "paid" ]]; then
+    if [[ "$(parse_yaml "adapters.$tool.type")" == "compat" ]]; then name=$(parse_yaml "adapters.$tool.auth_env_var")
+    elif [[ -n "${GEMINI_API_KEY:-}" ]]; then name=GEMINI_API_KEY
+    else name=GOOGLE_APPLICATION_CREDENTIALS; fi
+    [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ && -n "${!name:-}" ]] || name=""
+  fi
+  (
+    if [[ -n "$name" ]]; then export "${name?}"; fi
+    "$@"
+  )
+}
+
 run_adapter_health() {
-  # $1 = tool name (any configured adapter). Echoes the adapter's health JSON.
+  # The answer of adapter_health for the same arguments, plus `paid`: whether this way is paid by use.
+  # Nothing may choose a paid tool by itself, so every reader of the health needs to see it.
+  local paid=false
+  if [[ "$(route_of "$1" "${3:-review}")" == "paid" ]]; then paid=true; fi
+  adapter_health "$@" | jq --argjson paid "$paid" '. + {paid:$paid}' 2>/dev/null \
+    || echo "{\"tool\":\"$1\",\"status\":\"unavailable\",\"paid\":$paid,\"reason\":\"the health answer could not be read; check that jq is installed\"}"
+}
+
+adapter_health() {
+  # $1 = tool name (any configured adapter). Echoes the adapter's health JSON. A tool that may not run is
+  # not started at all; `reason` says why and `fix` what to do. For gemini this is the review.
   # For compat adapters, supplies the endpoint/auth/name flags they need to
   # report accurately (Layer A adapters do not read the config themselves).
-  local tool="$1" adapter
+  # $2 and $3: the directory whose content would be sent, and implement or review (the default).
+  local tool="$1" dir="${2:-$PROJECT_ROOT}" task="${3:-review}" adapter problem answer
   adapter=$(adapter_script_for "$tool")
   if [[ ! -f "$adapter" ]]; then
     echo "{\"tool\":\"$tool\",\"status\":\"unavailable\",\"reason\":\"adapter file missing\"}"
     return
   fi
-  local hargs=()
+  problem=$(route_problem "$tool" "$task" "$dir")
+  if [[ -n "$problem" ]]; then
+    jq '{tool, status:"unavailable", version:"unknown", auth_valid:false, model:"unknown", reason:(.error_type + ": " + .detail), fix:.detail}' \
+      <<< "$problem" 2>/dev/null || echo "{\"tool\":\"$tool\",\"status\":\"unavailable\",\"reason\":\"not allowed by the settings\",\"fix\":\"install jq for the details\"}"
+    return
+  fi
+  local hargs=(--worktree "$dir") model effort
+  model=$(parse_yaml "adapters.$tool.model")
+  effort=$(parse_yaml "adapters.$tool.reasoning_effort")
+  if [[ -n "$model" && "$model" != "null" ]]; then hargs+=(--model "$model"); fi
+  if [[ -n "$effort" ]]; then hargs+=(--reasoning-effort "$effort"); fi
   if [[ "$(parse_yaml "adapters.$tool.type")" == "compat" ]]; then
     local b a s
     b=$(parse_yaml "adapters.$tool.base_url")
@@ -251,29 +437,114 @@ run_adapter_health() {
     [[ -n "$a" && "$a" != "null" ]] && hargs+=(--auth-env-var "$a")
     [[ -n "$s" && "$s" != "null" ]] && hargs+=(--api-style "$s")
   fi
-  bash "$adapter" health "${hargs[@]+"${hargs[@]}"}" 2>/dev/null || echo "{\"tool\":\"$tool\",\"status\":\"unavailable\",\"reason\":\"health command failed\"}"
+  answer=$(with_paid_key "$tool" "$(route_of "$tool" "$task")" bash "$adapter" health "${hargs[@]}" 2>/dev/null) \
+    || answer="{\"tool\":\"$tool\",\"status\":\"unavailable\",\"detail\":\"health command failed\"}"
+  # The adapters put their explanation into `detail`.
+  jq 'if .status != "ready" and .reason == null then . + {reason:("unavailable: " + (.detail // "not ready")), fix:(.detail // "run the tool once by hand")} else . end' \
+    <<< "$answer" 2>/dev/null || echo "{\"tool\":\"$tool\",\"status\":\"unavailable\",\"reason\":\"health command failed\"}"
 }
 
-budget_session_total() {
-  # Sum USD spent in current session (last 1 hour heuristic).
-  # Returns numeric string. FAIL-CLOSED on missing dependencies — if we can't
-  # read the ledger reliably, callers must treat the result as "unknown high"
-  # and refuse to dispatch.
-  if [[ ! -f "$LEDGER" ]]; then
-    echo "0.0000"
-    return 0
-  fi
-  if ! command -v jq >/dev/null 2>&1; then
-    # FAIL-CLOSED: without jq we can't sum the ledger reliably. Refuse to
-    # report a number; caller will see "UNKNOWN" and skip dispatch.
-    echo "UNKNOWN"
-    return 1
-  fi
+budget_cap() {
+  # $1 = per_task_usd or per_session_usd, $2 = its default. Echoes the limit as a plain number. FAIL-CLOSED:
+  # for anything else, such as "10,00" or "$10", it echoes what is wrong and returns 1.
+  local value
+  value=$(parse_yaml "budget.$1")
+  value="${value:-$2}"
+  if [[ "$value" =~ ^(0|[1-9][0-9]*)(\.[0-9]+)?$ ]]; then echo "$value"; return 0; fi
+  echo "budget.$1 in .tl-telar/external-tools.yaml is not a plain number such as 10.00: $value"
+  return 1
+}
 
-  local cutoff
-  cutoff=$(date -u -v-1H +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d '1 hour ago' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo "1970-01-01T00:00:00Z")
+budget_ledger() {
+  # budget_ledger total
+  #   Echoes the USD spent in the current session (last 1 hour heuristic). Writes nothing.
+  # budget_ledger reserve <tool> <task> <per-task cap> <per-session cap>
+  #   Writes the per-task cap as a line of its own before a paid program starts, and echoes the id of that line.
+  #   When the call ends, a second line with this id holds the real amount; for every id the last line counts.
+  #   So a call that is killed keeps counting with the cap. Reading and writing happen under a lock, because
+  #   parallel calls would otherwise pass the limit together.
+  # FAIL-CLOSED: when a line cannot be read, the file cannot be written or the limit is reached, it echoes what is
+  # wrong and returns 1.
+  node - "$LEDGER" "$PROJECT_ROOT/.tl-telar/temp/external-tools-budget.lock" "$@" 2>/dev/null <<'EOF' || { [[ $? -eq 1 ]] || echo "budget_unreadable: node is required to read the budget ledger"; return 1; }
+'use strict';
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const [file, lockFile, mode, tool, task, ...caps] = process.argv.slice(2);
 
-  jq -s --arg c "$cutoff" '[.[] | select(.timestamp >= $c) | .usd] | add // 0' "$LEDGER" 2>/dev/null | head -1
+// The lock is held for a few milliseconds. One that is older than this was left behind by a crash.
+const ABANDONED_MS = 10_000;
+const WAIT_MS = 30_000;
+
+const unreadable = (why) => new Error(`budget_unreadable: the budget ledger ${file} cannot be used: ${why}`);
+
+function readLedger() {
+  let text = '';
+  try { fs.accessSync(file, fs.constants.R_OK | fs.constants.W_OK); text = fs.readFileSync(file, 'utf8'); }
+  catch (error) { if (error.code !== 'ENOENT') throw unreadable(error.code); }
+  const calls = new Map();
+  text.split('\n').forEach((line, i) => {
+    if (!line.trim()) return;
+    let row;
+    try { row = JSON.parse(line); } catch { /* reported below */ }
+    const at = Date.parse(row?.timestamp);
+    if (Number.isNaN(at) || !Number.isFinite(row.usd) || row.usd < 0) throw unreadable(`line ${i + 1} is not a valid entry; correct or remove it`);
+    calls.set(row.id ?? i, { at, usd: row.usd });
+  });
+  const since = Date.now() - 3600_000;
+  const total = [...calls.values()].filter(({ at }) => at >= since).reduce((sum, { usd }) => sum + usd, 0);
+  return { total, endsInLine: text !== '' && !text.endsWith('\n') };
+}
+
+/** Which file has this name now: undefined when there is none. A new file with the same name is another one. */
+function look(name) {
+  try { const { ino, mtimeMs } = fs.statSync(name); return { id: `${ino}-${mtimeMs}`, age: Math.abs(Date.now() - mtimeMs) }; }
+  catch (error) { if (error.code === 'ENOENT') return undefined; throw error; }
+}
+
+/**
+ * Runs work(isHeld) while this process owns the lock file. Only one process may remove an abandoned lock, and only
+ * that one: it needs a second lock, named after the abandoned one, so nobody removes the new lock of somebody else.
+ */
+function withLock(name, deadline, work) {
+  let mine;
+  while (!mine) {
+    try { fs.closeSync(fs.openSync(name, 'wx')); mine = look(name)?.id; }
+    catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      if (Date.now() > deadline) throw new Error(`${name} stays locked`);
+      const holder = look(name);
+      if (holder && holder.age > ABANDONED_MS) withLock(`${name}.${holder.id}`, deadline, (isHeld) => { if (look(name)?.id === holder.id && isHeld()) fs.rmSync(name); });
+      else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    }
+  }
+  const isHeld = () => look(name)?.id === mine;
+  try { return work(isHeld); } finally { if (isHeld()) fs.rmSync(name, { force: true }); }
+}
+
+function reserve(isHeld) {
+  const [cap, session] = caps.map(Number);
+  const { total, endsInLine } = readLedger();
+  if (total + cap - session > 1e-9) throw new Error(`cost_limit_exceeded:per_session:total=${total.toFixed(4)}:reserve=${cap}:cap=${session}: a call starts only when budget.per_task_usd still fits into budget.per_session_usd`);
+  const id = crypto.randomUUID();
+  const row = { timestamp: new Date().toISOString(), tool, command: task, input_tokens: 0, output_tokens: 0, usd: cap, exit_code: null, id };
+  if (!isHeld()) throw new Error('the lock was lost');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.appendFileSync(file, `${endsInLine ? '\n' : ''}${JSON.stringify(row)}\n`);
+  return id;
+}
+
+try {
+  if (mode === 'total') console.log(readLedger().total.toFixed(4));
+  else {
+    fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+    console.log(withLock(lockFile, Date.now() + WAIT_MS, reserve));
+  }
+} catch (error) {
+  console.log(/^(budget_unreadable|cost_limit_exceeded):/.test(error.message) ? error.message : unreadable(error.message).message);
+  process.exitCode = 1;
+}
+EOF
 }
 
 # Dependency-free USD comparison via Node. Returns 0 if $1 > $2, else 1.
@@ -289,57 +560,60 @@ usd_gt() {
   node -e "process.exit(Number(process.argv[1]) > Number(process.argv[2]) ? 0 : 1)" "$1" "$2"
 }
 
-budget_preflight() {
-  # $1 = estimated USD for this task
-  # Returns 0 on OK, non-zero on cost_limit_exceeded. Echoes a reason
-  # string on failure. FAIL-CLOSED if any dependency is missing.
-  local est="$1"
-  local per_task per_sess sess_total
-  per_task=$(parse_yaml "budget.per_task_usd")
-  per_sess=$(parse_yaml "budget.per_session_usd")
-  sess_total=$(budget_session_total)
-
-  # If parse_yaml returned empty (no yq, no python3, or missing key),
-  # use defaults from master design.
-  per_task="${per_task:-1.00}"
-  per_sess="${per_sess:-10.00}"
-
-  # FAIL-CLOSED if session total is UNKNOWN (jq missing).
-  if [[ "$sess_total" == "UNKNOWN" ]]; then
-    echo "cost_limit_exceeded:dependency_missing:reason=jq required for budget ledger sum"
-    return 1
-  fi
-
+budget_reserve() {
+  # $1 = tool, $2 = implement|review, $3 = estimated USD for this task.
+  # Echoes the id of the reservation, or a reason and returns 1. Without a reservation no paid call may start.
+  local tool="$1" task="$2" est="$3" per_task per_sess
+  # A limit or a ledger that cannot be read stops the call: it must not count as "no limit" or "nothing spent".
+  per_task=$(budget_cap per_task_usd 1.00) || { echo "budget_unreadable: $per_task"; return 1; }
+  per_sess=$(budget_cap per_session_usd 10.00) || { echo "budget_unreadable: $per_sess"; return 1; }
   if usd_gt "$est" "$per_task"; then
     echo "cost_limit_exceeded:per_task:est=$est:cap=$per_task"
     return 1
   fi
+  budget_ledger reserve "$tool" "$task" "$per_task" "$per_sess"
+}
 
-  # sess_total + est > per_sess
-  local projected
-  if command -v node >/dev/null 2>&1; then
-    projected=$(node -e "process.stdout.write(String(Number(process.argv[1]) + Number(process.argv[2])))" "$sess_total" "$est")
-  else
-    echo "cost_limit_exceeded:dependency_missing:reason=node required for budget projection"
-    return 1
-  fi
+paid_usd() {
+  # $1 = tool, $2 = envelope, $3 = input tokens, $4 = output tokens. Echoes what a call that is paid by use
+  # counts for. Pricing precedence: per-adapter config pricing (model-agnostic, so it works even when the adapter
+  # runs a model string the built-in table doesn't know) > estimate-cost.sh built-in table. FAIL-CLOSED: without a
+  # known price, or without the token counts (a failed or stopped run reports none), it counts as the
+  # per-task cap at least, so that the session budget still accrues and trips. Never a silent $0.
+  local tool="$1" envelope="$2" in_tok="$3" out_tok="$4" model price_in price_out cost_json usd="" cap why=""
+  # The adapter refused before it started the program. Such an answer has no `cost`.
+  if jq -e 'type == "object" and has("error_type") and (has("cost") | not)' <<< "$envelope" >/dev/null 2>&1; then echo 0; return 0; fi
 
-  if usd_gt "$projected" "$per_sess"; then
-    echo "cost_limit_exceeded:per_session:total=$sess_total:est=$est:projected=$projected:cap=$per_sess"
-    return 1
+  model=$(jq -r '.model // "unknown"' <<< "$envelope" 2>/dev/null) || model="unknown"
+  price_in=$(parse_yaml "adapters.$tool.pricing.input_per_1m")
+  price_out=$(parse_yaml "adapters.$tool.pricing.output_per_1m")
+  local est_args=(--model "$model" --input-tokens "$in_tok" --output-tokens "$out_tok")
+  if [[ -n "$price_in" && -n "$price_out" ]]; then est_args+=(--input-usd-per-m "$price_in" --output-usd-per-m "$price_out"); fi
+  cost_json=$(bash "$PLUGIN_ROOT/scripts/estimate-cost.sh" "${est_args[@]}" 2>/dev/null) || true
+  usd=$(jq -r 'if .pricing_known == true then .estimated_usd else empty end' <<< "$cost_json" 2>/dev/null) || usd=""
+  if [[ ! "$usd" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    usd=0
+    why="no pricing known for model '$model' (tool=$tool). Declare adapters.$tool.pricing.{input_per_1m,output_per_1m} in .tl-telar/external-tools.yaml"
   fi
-  return 0
+  if [[ "$in_tok" == "0" || "$out_tok" == "0" ]]; then why="the run of $tool did not report its token use"; fi
+  if [[ -n "$why" ]]; then
+    cap=$(budget_cap per_task_usd 1.00) || cap="1.00"
+    if usd_gt "$cap" "$usd"; then usd="$cap"; fi
+    echo "WARNING: $why. Recording \$$usd to the ledger, at least the per-task cap (fail-closed)." >&2
+  fi
+  echo "$usd"
 }
 
 ledger_append() {
   # Append a JSONL row for accounting.
-  # $1=tool $2=command $3=tokens_in $4=tokens_out $5=usd $6=exit_code
-  # The ONLY write path in this script — directory creation lives here so
+  # $1=tool $2=command $3=tokens_in $4=tokens_out $5=usd $6=exit_code $7=id of the reservation that this line
+  # corrects, empty for a subscription run
+  # Besides the reservation the ONLY write path in this script — directory creation lives here so
   # read-only subcommands never mutate the project.
-  local ts
+  local ts id=""
   ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  mkdir -p "$(dirname "$LEDGER")"
-  echo "{\"timestamp\":\"$ts\",\"tool\":\"$1\",\"command\":\"$2\",\"input_tokens\":$3,\"output_tokens\":$4,\"usd\":$5,\"exit_code\":$6}" >> "$LEDGER"
+  if [[ -n "${7:-}" ]]; then id=",\"id\":\"$7\""; fi
+  mkdir -p "$(dirname "$LEDGER")" && echo "{\"timestamp\":\"$ts\",\"tool\":\"$1\",\"command\":\"$2\",\"input_tokens\":$3,\"output_tokens\":$4,\"usd\":$5,\"exit_code\":$6$id}" >> "$LEDGER"
 }
 
 # ---------- Subcommands ----------
@@ -414,22 +688,20 @@ EOF
 }
 
 cmd_budget_status() {
-  local sess_total per_task per_sess
-  # set -e safe capture: budget_session_total returns non-zero (UNKNOWN) when
-  # jq is missing and a ledger exists. A bare assignment would silently exit
-  # this function under errexit with no output — fail LOUD instead.
-  sess_total=$(budget_session_total) || true
-  if [[ "$sess_total" == "UNKNOWN" || -z "$sess_total" ]]; then
-    sess_total="${sess_total:-UNKNOWN}"
-    echo '{"error_type":"dependency_missing","detail":"jq is required to sum the budget ledger. Install jq (brew install jq / apt install jq).","session_total_usd":"UNKNOWN"}'
+  # In the same state a paid call would not start, so say why instead of printing numbers.
+  local sess_total per_task per_sess problem=""
+  sess_total=$(budget_ledger total) || problem="${sess_total#budget_unreadable: }"
+  per_task=$(budget_cap per_task_usd 1.00) || problem="$per_task"
+  per_sess=$(budget_cap per_session_usd 10.00) || problem="$per_sess"
+  if [[ -n "$problem" ]]; then
+    problem="${problem//\\/\\\\}"
+    printf '{"error_type":"budget_unreadable","detail":"%s","session_total_usd":"UNKNOWN"}\n' "${problem//\"/\\\"}"
     return 4
   fi
-  per_task=$(parse_yaml "budget.per_task_usd")
-  per_sess=$(parse_yaml "budget.per_session_usd")
   cat <<EOF
 {
-  "per_task_cap_usd": "${per_task:-1.00}",
-  "per_session_cap_usd": "${per_sess:-10.00}",
+  "per_task_cap_usd": "$per_task",
+  "per_session_cap_usd": "$per_sess",
   "session_total_usd": "$sess_total",
   "ledger_file": "$LEDGER"
 }
@@ -437,7 +709,7 @@ EOF
 }
 
 cmd_dispatch() {
-  local task="" tool="auto" worktree="" prompt_file="" rubric_file="" spec_file="" attempt=1
+  local task="" tool="auto" worktree="" prompt_file="" rubric_file="" spec_file="" attempt=1 review_args=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --task)
@@ -466,6 +738,16 @@ cmd_dispatch() {
       --spec-file)
         [[ $# -ge 2 ]] || usage_err "--spec-file requires a value"
         spec_file="$2"; shift 2 ;;
+      --base)
+        [[ $# -ge 2 && -n "$2" ]] || usage_err "--base requires a commit"
+        review_args+=(--base "$2"); shift 2 ;;
+      --paths)
+        [[ $# -ge 2 ]] || usage_err "--paths requires a value"
+        review_args+=(--paths "$2"); shift 2 ;;
+      --risk-tier)
+        [[ $# -ge 2 ]] || usage_err "--risk-tier requires a value"
+        [[ "$2" =~ ^(trivial|standard|critical)$ ]] || usage_err "invalid --risk-tier value: $2 (allowed: trivial, standard, critical)"
+        review_args+=(--risk-tier "$2"); shift 2 ;;
       --attempt)
         [[ $# -ge 2 ]] || usage_err "--attempt requires a value"
         attempt="$2"
@@ -493,8 +775,8 @@ cmd_dispatch() {
   fi
 
   # Fail-closed dependency check.  jq is needed for adapter envelope parsing
-  # (cost extraction) and for budget ledger sum. node is needed for safe
-  # USD comparison and JSON shape construction.  Missing either tool means
+  # (cost extraction). node is needed for the settings, the budget ledger sum,
+  # safe USD comparison and JSON shape construction.  Missing either tool means
   # we cannot account for the dispatch reliably, which would silently
   # undercount the ledger and bypass the budget circuit breaker.  Refuse.
   if ! command -v jq >/dev/null 2>&1; then
@@ -511,8 +793,11 @@ cmd_dispatch() {
   # in that order. "claude" entries are skipped here — claude is the built-in
   # fallback (Task() spawn), not an external adapter. If escalation_order is
   # absent, fall back to the adapter definition order from list_adapters.
+  # A tool that is paid by use is never picked here, not even after an opt-in:
+  # nothing may slide into a paid API by itself. It needs an explicit --tool.
+  local chosen=""
   if [[ "$tool" == "auto" ]]; then
-    local order chosen="" cand status
+    local order cand status
     order=$(parse_yaml_list "routing.escalation_order")
     [[ -z "$order" ]] && order=$(list_adapters)
     while IFS= read -r cand; do
@@ -521,7 +806,9 @@ cmd_dispatch() {
       is_known_adapter "$cand" || continue
       [[ "$(parse_yaml "adapters.$cand.enabled")" == "true" ]] || continue
       [[ -f "$(adapter_script_for "$cand")" ]] || continue
-      status=$(run_adapter_health "$cand" | jq -r '.status' 2>/dev/null || echo "unavailable")
+      [[ "$(route_of "$cand" "$task")" != "paid" ]] || continue
+      [[ -z "$(route_problem "$cand" "$task" "$worktree")" ]] || continue
+      status=$(run_adapter_health "$cand" "$worktree" "$task" | jq -r '.status' 2>/dev/null || echo "unavailable")
       if [[ "$status" == "ready" ]]; then chosen="$cand"; break; fi
     done <<< "$order"
     if [[ -n "$chosen" ]]; then
@@ -586,19 +873,35 @@ cmd_dispatch() {
       echo "{\"error_type\":\"adapter_missing\",\"tool\":\"$tool\",\"detail\":\"$adapter_file not found\"}"
       return 5
     fi
-    # Health ready?
-    local health_status
-    health_status=$(run_adapter_health "$tool" | jq -r '.status' 2>/dev/null || echo "unavailable")
+    # Allowed by the owner's settings? The YAML alone never decides this.
+    local problem
+    problem=$(route_problem "$tool" "$task" "$worktree")
+    if [[ -n "$problem" ]]; then
+      echo "$problem"
+      return 5
+    fi
+  fi
+  local route
+  route=$(route_of "$tool" "$task")
+
+  # Health ready? Not asked again after auto-routing, and not for the two ways that check more than
+  # this themselves: the shared runner (sign-in, plan, quota) and Gemini's implement, whose health is the review's.
+  if [[ -z "$chosen" && "$route" != "shared" && "$tool:$task" != "gemini:implement" ]]; then
+    local health health_status
+    health=$(run_adapter_health "$tool" "$worktree" "$task")
+    health_status=$(jq -r '.status' <<< "$health" 2>/dev/null || echo "unavailable")
     if [[ "$health_status" != "ready" ]]; then
-      echo "{\"error_type\":\"adapter_unhealthy\",\"tool\":\"$tool\",\"status\":\"$health_status\",\"detail\":\"adapter $tool reports status != ready; check auth and CLI install\"}"
+      jq -nc --arg tool "$tool" --arg status "$health_status" --arg why "$(jq -r '.reason // "check auth and CLI install"' <<< "$health" 2>/dev/null || true)" \
+        '{error_type:"adapter_unhealthy", tool:$tool, status:$status, detail:("adapter " + $tool + " reports status != ready; " + $why), fallback:"claude"}'
       return 5
     fi
   fi
 
-  # Budget preflight (estimate USD from a rough heuristic — actual cost computed post-invocation)
-  local est_usd="0.10"  # placeholder for preflight; refine when we know context size
-  if ! preflight_msg=$(budget_preflight "$est_usd"); then
-    echo "{\"error_type\":\"cost_limit_exceeded\",\"detail\":\"$preflight_msg\"}"
+  # Budget reservation: the per-task cap counts from here on, and the actual cost replaces it post-invocation.
+  # Only for tools that are paid by use: a subscription costs nothing extra and is limited by its quota.
+  local est_usd="0.10" reservation=""  # placeholder: a smaller per-task cap means that no paid call is wanted
+  if [[ "$route" == "paid" ]] && ! reservation=$(budget_reserve "$tool" "$task" "$est_usd"); then
+    jq -nc --arg detail "$reservation" '{error_type:"cost_limit_exceeded", detail:$detail}'
     return 3
   fi
 
@@ -609,9 +912,10 @@ cmd_dispatch() {
   if [[ -n "$prompt_file" ]]; then args+=("--prompt-file" "$prompt_file"); fi
   if [[ -n "$rubric_file" ]]; then args+=("--rubric-file" "$rubric_file"); fi
   if [[ -n "$spec_file" ]]; then args+=("--spec-file" "$spec_file"); fi
+  if [[ "$task" == "review" ]]; then args+=(${review_args[@]+"${review_args[@]}"}); fi
 
   # Model + reasoning-effort overrides from config. BLANK (or absent => yq "null")
-  # means "respect the tool's own config" (e.g. ~/.codex/config.toml) — pass nothing.
+  # means "the tool's own default" (for codex and gemini: the owner's model settings) — pass nothing.
   local cfg_model cfg_effort cfg_timeout
   cfg_model=$(parse_yaml "adapters.$tool.model")
   cfg_effort=$(parse_yaml "adapters.$tool.reasoning_effort")
@@ -644,17 +948,15 @@ cmd_dispatch() {
   fi
 
   # Layer-B hard timeout: wrap the entire adapter invocation so a hung adapter
-  # (e.g. codex exec with MCP transport glitch) cannot block indefinitely.
+  # cannot block indefinitely.
   # Uses system timeout/gtimeout when available; falls back to adapter's own
-  # safe_invoke (which already has the timeout we just passed via --timeout).
-  local envelope exit_code
-  if command -v timeout >/dev/null 2>&1; then
-    envelope=$(timeout "$cfg_timeout" bash "$adapter" "${args[@]}" 2>&1) && exit_code=0 || exit_code=$?
-  elif command -v gtimeout >/dev/null 2>&1; then
-    envelope=$(gtimeout "$cfg_timeout" bash "$adapter" "${args[@]}" 2>&1) && exit_code=0 || exit_code=$?
-  else
-    envelope=$(bash "$adapter" "${args[@]}" 2>&1) && exit_code=0 || exit_code=$?
-  fi
+  # limit (which already has the timeout we just passed via --timeout).
+  # The shared runner stops by itself at that time and then needs a moment to end the provider cleanly.
+  local envelope exit_code limit=() hard_timeout="$cfg_timeout"
+  if [[ "$route" == "shared" ]]; then hard_timeout=$(( 10#$cfg_timeout + 60 )); fi
+  if command -v timeout >/dev/null 2>&1; then limit=(timeout "$hard_timeout")
+  elif command -v gtimeout >/dev/null 2>&1; then limit=(gtimeout "$hard_timeout"); fi
+  envelope=$(with_paid_key "$tool" "$route" ${limit[@]+"${limit[@]}"} bash "$adapter" "${args[@]}" 2>&1) && exit_code=0 || exit_code=$?
   # Normalise timeout exit code: both system timeout (124) and adapter safe_invoke
   # (also 124) surface as error_type=timeout in the envelope. If the outer wrapper
   # killed the process before the adapter could emit JSON, synthesise a minimal
@@ -670,40 +972,18 @@ cmd_dispatch() {
         "raw_log":"","error_type":"timeout"}')
   fi
 
-  # Parse envelope to extract cost
-  local in_tok out_tok model
-  in_tok=$(echo "$envelope" | jq -r '.cost.input_tokens // 0' 2>/dev/null || echo 0)
-  out_tok=$(echo "$envelope" | jq -r '.cost.output_tokens // 0' 2>/dev/null || echo 0)
-  model=$(echo "$envelope" | jq -r '.model // "unknown"' 2>/dev/null || echo "unknown")
+  # Tokens and USD for the ledger. Anything but a whole number counts as unknown, which is 0 here.
+  # A subscription run costs nothing.
+  local in_tok out_tok usd=0
+  in_tok=$(jq -r '.cost.input_tokens // 0' <<< "$envelope" 2>/dev/null) || in_tok=0
+  out_tok=$(jq -r '.cost.output_tokens // 0' <<< "$envelope" 2>/dev/null) || out_tok=0
+  [[ "$in_tok" =~ ^[0-9]+$ ]] || in_tok=0
+  [[ "$out_tok" =~ ^[0-9]+$ ]] || out_tok=0
+  if [[ "$route" == "paid" ]]; then usd=$(paid_usd "$tool" "$envelope" "$in_tok" "$out_tok"); fi
 
-  # Compute USD. Pricing precedence: per-adapter config pricing (model-agnostic,
-  # so it works even when the adapter runs a model string the built-in table
-  # doesn't know — e.g. codex running gpt-5.6) > estimate-cost.sh built-in table
-  # > FAIL-CLOSED. An unknown/undeclared price must NEVER be recorded as $0: that
-  # silently undercounts the ledger and bypasses the budget circuit breaker.
-  local price_in price_out cost_json usd pricing_known
-  price_in=$(parse_yaml "adapters.$tool.pricing.input_per_1m")
-  price_out=$(parse_yaml "adapters.$tool.pricing.output_per_1m")
-  local est_args=(--model "$model" --input-tokens "$in_tok" --output-tokens "$out_tok")
-  if [[ -n "$price_in" && "$price_in" != "null" && -n "$price_out" && "$price_out" != "null" ]]; then
-    est_args+=(--input-usd-per-m "$price_in" --output-usd-per-m "$price_out")
-  fi
-  cost_json=$(bash "$PLUGIN_ROOT/scripts/estimate-cost.sh" "${est_args[@]}" 2>/dev/null) || true
-  pricing_known=$(echo "$cost_json" | jq -r '.pricing_known // false' 2>/dev/null || echo false)
-  if [[ "$pricing_known" == "true" ]]; then
-    usd=$(echo "$cost_json" | jq -r '.estimated_usd' 2>/dev/null || echo "0.00")
-  else
-    # FAIL-CLOSED: no known pricing for this model. Record the per-task cap as a
-    # conservative cost so the session budget still accrues (and trips), and warn
-    # LOUDLY — never a silent $0.
-    local cap
-    cap=$(parse_yaml "budget.per_task_usd"); cap="${cap:-1.00}"
-    usd="$cap"
-    echo "WARNING: no pricing known for model '$model' (tool=$tool). Declare adapters.$tool.pricing.{input_per_1m,output_per_1m} in .tl-telar/external-tools.yaml. Recording conservative per-task cap \$$cap to the ledger (fail-closed)." >&2
-  fi
-
-  # Append to ledger
-  ledger_append "$tool" "$task" "$in_tok" "$out_tok" "$usd" "$exit_code"
+  # Append to ledger. The work is done, so a failure here must not swallow the envelope; a reservation then stays.
+  ledger_append "$tool" "$task" "$in_tok" "$out_tok" "$usd" "$exit_code" "$reservation" \
+    || echo "WARNING: the result of this call could not be written to $LEDGER${reservation:+; it keeps counting with the per-task cap}" >&2
 
   # Echo envelope (caller parses it)
   echo "$envelope"
@@ -711,125 +991,15 @@ cmd_dispatch() {
 }
 
 cmd_parse_verdict() {
-  local envelope_file="$1"
+  # The rules are in tl-telar-external-review.js: PASS only for an answer that is one JSON object of the
+  # expected shape without a blocking finding; scanning a text can only lead to FAIL or UNKNOWN.
+  local envelope_file="${1:-}"
   if [[ ! -f "$envelope_file" ]]; then
-    echo '{"verdict":"UNKNOWN","reason":"envelope file not found"}' >&2
+    echo '{"verdict":"UNKNOWN","reason":"envelope file not found","issues":[],"base":null,"warnings":[]}' >&2
     return 1
   fi
-
-  local raw_log
-  raw_log=$(jq -r '.raw_log // ""' "$envelope_file" 2>/dev/null)
-
-  if [[ -z "$raw_log" ]]; then
-    echo '{"verdict":"UNKNOWN","reason":"empty raw_log","issues":[]}'
-    return 0
-  fi
-
-  # Strategy 0: unwrap agent-stream envelopes. Codex emits JSONL where the model's
-  # actual answer (which holds the {verdict,...} JSON) is nested INSIDE an
-  # agent_message item's `.text` string (escaped), and claude -p wraps it in
-  # `.result`. The brace-scanner below can't see a verdict key buried in an escaped
-  # string, so pull the final message text out first and scan THAT. If raw_log is
-  # already plain text/JSON (compat already unwraps to .result), extraction yields
-  # nothing and we keep the original.
-  if command -v jq >/dev/null 2>&1; then
-    local unwrapped
-    unwrapped=$(printf '%s' "$raw_log" | jq -rs '
-      ([ .[] | select(.item?.type=="agent_message") | .item.text ] | last)
-      // ([ .[] | .result? | select(. != null) ] | last)
-      // ""
-    ' 2>/dev/null || true)
-    if [[ -n "$unwrapped" ]]; then raw_log="$unwrapped"; fi
-  fi
-
-  # Strategy 1: raw_log is itself valid JSON with {verdict, issues}.
-  if echo "$raw_log" | jq -e '.verdict' >/dev/null 2>&1; then
-    local v issues
-    v=$(echo "$raw_log" | jq -r '.verdict')
-    issues=$(echo "$raw_log" | jq -c '.issues // []')
-    # Normalize verdict to PASS|FAIL|UNKNOWN
-    case "$v" in
-      PASS|pass) v="PASS" ;;
-      FAIL|fail) v="FAIL" ;;
-      *) v="UNKNOWN" ;;
-    esac
-    echo "{\"verdict\":\"$v\",\"issues\":$issues,\"source\":\"json_parse\"}"
-    return 0
-  fi
-
-  # Strategy 2: raw_log contains JSON embedded in prose. We need a proper
-  # brace-balanced extractor (regex {[^{}]*} fails on nested objects like
-  # {"verdict":"FAIL","issues":[{"rule":"G3"}]}). Delegate to Node for a
-  # correctness-first scan that respects strings and escapes.
-  local extracted
-  if command -v node >/dev/null 2>&1; then
-    extracted=$(node -e '
-      const s = process.argv[1];
-      // Find the first JSON object that contains a "verdict" key.
-      // Scan for { ... } honoring nested braces, string literals, and escapes.
-      function scan(s, startIdx) {
-        let i = startIdx, depth = 0, inStr = false, esc = false, start = -1;
-        for (; i < s.length; i++) {
-          const c = s[i];
-          if (esc) { esc = false; continue; }
-          if (inStr) {
-            if (c === "\\") esc = true;
-            else if (c === "\"") inStr = false;
-            continue;
-          }
-          if (c === "\"") { inStr = true; continue; }
-          if (c === "{") { if (depth === 0) start = i; depth++; continue; }
-          if (c === "}") {
-            depth--;
-            if (depth === 0 && start >= 0) {
-              const candidate = s.slice(start, i + 1);
-              try {
-                const parsed = JSON.parse(candidate);
-                if (parsed && typeof parsed === "object" && "verdict" in parsed) {
-                  return candidate;
-                }
-              } catch (e) { /* not valid JSON; keep scanning */ }
-              start = -1;
-            }
-            continue;
-          }
-        }
-        return "";
-      }
-      const out = scan(s, 0);
-      process.stdout.write(out);
-    ' "$raw_log" 2>/dev/null)
-  else
-    # Fallback when Node unavailable: try the regex (will still fail on
-    # nested objects but better than nothing). Caller will likely land in
-    # the grep_fallback path on failure.
-    extracted=$(echo "$raw_log" | grep -o '{[^{}]*"verdict"[^{}]*}' | head -1 || true)
-  fi
-
-  if [[ -n "$extracted" ]] && echo "$extracted" | jq -e '.verdict' >/dev/null 2>&1; then
-    local v issues
-    v=$(echo "$extracted" | jq -r '.verdict')
-    issues=$(echo "$extracted" | jq -c '.issues // []' 2>/dev/null || echo '[]')
-    case "$v" in
-      PASS|pass) v="PASS" ;;
-      FAIL|fail) v="FAIL" ;;
-      *) v="UNKNOWN" ;;
-    esac
-    echo "{\"verdict\":\"$v\",\"issues\":$issues,\"source\":\"embedded_json\"}"
-    return 0
-  fi
-
-  # Strategy 3: grep fallback. Best-effort PASS/FAIL detection.
-  if echo "$raw_log" | grep -qiE 'verdict["[:space:]]*[:=][[:space:]]*"?FAIL"?\b|^FAIL\b|\bFAIL$'; then
-    echo '{"verdict":"FAIL","issues":[{"summary":"raw_log grep-detected FAIL — review manually"}],"source":"grep_fallback"}'
-    return 0
-  fi
-  if echo "$raw_log" | grep -qiE 'verdict["[:space:]]*[:=][[:space:]]*"?PASS"?\b|^PASS\b|\bPASS$'; then
-    echo '{"verdict":"PASS","issues":[],"source":"grep_fallback"}'
-    return 0
-  fi
-
-  echo '{"verdict":"UNKNOWN","reason":"could not parse raw_log via any strategy","issues":[]}'
+  node "$SCRIPTS_DIR/tl-telar-external-review.js" verdict "$envelope_file" 2>/dev/null \
+    || echo '{"verdict":"UNKNOWN","reason":"the envelope could not be read; check that node is installed","issues":[],"base":null,"warnings":[]}'
 }
 
 resolve_host() {
@@ -1008,6 +1178,7 @@ case "${1:-}" in
   health) cmd_health ;;
   budget-status) cmd_budget_status ;;
   parse-verdict) shift; cmd_parse_verdict "$@" ;;
+  check-paid-route) shift; cmd_check_paid_route "$@" ;; # for the adapters
   resolve-role) shift; cmd_resolve_role "$@" ;;
   resolve-host) shift; cmd_resolve_host "$@" ;;
   resolve-adapters-dir) cmd_resolve_adapters_dir ;;

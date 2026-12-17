@@ -10,9 +10,11 @@ const { review, resolveModel, findOutsideReads } = require('../../scripts/tl-tel
 const harness = require('./fixtures/review-harness');
 
 const { PROVIDERS, project, run, finding, sleep } = harness;
-const KEYS = ['OPENAI_API_KEY', 'CODEX_API_KEY', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_API_KEY',
+// Claude Code sets these for what it starts, also for these tests; with them no other host is accepted.
+for (const name of ['CLAUDECODE', 'CLAUDE_CODE_CHILD_SESSION']) delete process.env[name];
+const KEYS = ['OPENAI_API_KEY', 'CODEX_API_KEY', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'GEMINI_API_KEY', 'GOOGLE_API_KEY',
   'GOOGLE_GENAI_USE_VERTEXAI', 'GOOGLE_CLOUD_PROJECT', 'GOOGLE_APPLICATION_CREDENTIALS', 'TELAR_CANARY'];
-const ALLOWED = /^(PATH|HOME|USER|LOGNAME|SHELL|TMPDIR|LANG|LC_\w+|TERM|CODEX_HOME|SSL_CERT_FILE|SSL_CERT_DIR|__CF_USER_TEXT_ENCODING)$/;
+const ALLOWED = /^(PATH|HOME|USER|LOGNAME|SHELL|TMPDIR|LANG|LC_\w+|TERM|SSL_CERT_FILE|SSL_CERT_DIR|__CF_USER_TEXT_ENCODING)$/;
 // Assembled, so that this file itself can go through a review.
 const PRIVATE_KEY = ['-----BEGIN RSA', 'PRIVATE KEY-----'].join(' ');
 
@@ -33,23 +35,26 @@ for (const [name, p] of Object.entries(PROVIDERS)) {
   const promptOf = (out) => JSON.stringify(out.params(p.startTurn)[0]);
 
   test(`${name}: no environment variable outside the allow list reaches a provider process`, async () => {
-    for (const key of KEYS) process.env[key] = 'leak';
+    const own = name === 'codex' ? ['CODEX_HOME'] : []; // each adapter gets its own variables and no other's
+    for (const key of [...KEYS, 'CODEX_HOME']) process.env[key] = 'leak';
     try {
       const { events, result } = await run(project(), name);
       assert.equal(result.status, 'ok', result.error);
       const processes = events.filter((event) => event.env);
       assert.ok(processes.length > 0);
-      for (const { env } of processes) assert.deepEqual(Object.keys(env).filter((key) => !ALLOWED.test(key)), []);
-    } finally { for (const key of KEYS) delete process.env[key]; }
+      for (const { env } of processes) assert.deepEqual(Object.keys(env).filter((key) => !ALLOWED.test(key)), own);
+    } finally { for (const key of [...KEYS, 'CODEX_HOME']) delete process.env[key]; }
   });
 
   test(`${name}: nothing is sent without this provider's project permission`, async () => {
-    const other = name === 'codex' ? 'gemini-free' : 'codex';
-    for (const permissions of [null, [], [other]]) await failsBeforeLaunch('not_permitted', project({ permissions }));
+    const other = name === 'codex' ? 'gemini' : 'codex';
+    for (const settings of [null, {}, { allow: { [other]: ['read'] } }, { allow: { [name]: ['write'] } }, { allowFreePlan: [name] }]) {
+      await failsBeforeLaunch('not_permitted', project({ settings }));
+    }
     const broken = project();
     broken.write('.tl-telar/models.json', '{ not json');
     await failsBeforeLaunch('not_permitted', broken);
-    const none = project({ permissions: null });
+    const none = project({ settings: null });
     await failsBeforeLaunch('not_permitted', none);
     assert.ok(!fs.existsSync(path.join(none.dir, '.tl-telar/models.json')));
   });
@@ -120,10 +125,12 @@ for (const [name, p] of Object.entries(PROVIDERS)) {
     assert.equal((await run(project(), name, p.used(80), { risk: 'risky' })).result.status, 'ok');
   });
 
+  // Codex could go on with credits, so there it also stops the run; agy with credits turned on is refused before.
   test(`${name}: quota numbers that cannot be read are reported as unknown`, async () => {
     for (const value of [null, '85', undefined]) {
-      const { result } = await run(project(), name, p.usedRaw(value));
-      assert.equal(result.status, 'ok', result.error);
+      const { result, methods } = await run(project(), name, p.usedRaw(value), { risk: 'risky' });
+      assert.equal(result.errorClass, name === 'codex' ? 'quota' : undefined, result.error);
+      assert.equal(methods.includes(p.startTurn), name !== 'codex');
       assert.equal(result.quota.before, 'unknown');
     }
   });
@@ -178,6 +185,20 @@ for (const [name, p] of Object.entries(PROVIDERS)) {
     await harness.assertNoProcesses(harness.readEvents(repo.log));
   });
 
+  test(`${name}: the record on disk lists the sent files before they are sent, also in a resumed run`, async () => {
+    const repo = project();
+    const first = await run(repo, name);
+    const runs = path.join(repo.dir, '.tl-telar/runs');
+    const known = fs.readdirSync(runs);
+    const { output } = await harness.signalled(repo, name, { turns: [{ hang: true }] }, (event) => event.method === p.startTurn,
+      { signal: 'SIGKILL', options: { resume: first.result.runId } });
+    assert.equal(output, null);
+    const [file] = fs.readdirSync(runs).filter((entry) => entry.endsWith('.json') && !known.includes(entry));
+    const record = JSON.parse(fs.readFileSync(path.join(runs, file), 'utf8'));
+    assert.deepEqual([record.status, record.resumeOf, record.resumed, record.sentFiles], ['running', first.result.runId, true, ['src/a.js', 'src/new.js']]);
+    await harness.assertNoProcesses(harness.readEvents(repo.log));
+  });
+
   test(`${name}: resume continues the same thread in the same directory with the current change`, async () => {
     const repo = project();
     const first = await run(repo, name, { turns: [{ findings: [finding()] }] });
@@ -186,7 +207,7 @@ for (const [name, p] of Object.entries(PROVIDERS)) {
     const second = await run(repo, name, {}, { resume: first.result.runId });
     assert.equal(second.result.status, 'ok', second.result.error);
     assert.equal(second.result.resumed, true);
-    assert.equal(second.result.fallback, undefined);
+    assert.deepEqual([second.result.fallback, second.result.threadFallback], [undefined, undefined]);
     assert.deepEqual([second.result.threadId, second.result.resumeOf], [first.result.threadId, first.result.runId]);
     assert.equal(second.record.workDir, first.record.workDir);
     assert.notEqual(second.result.runId, first.result.runId);
@@ -257,7 +278,7 @@ for (const [name, p] of Object.entries(PROVIDERS)) {
     const out = await run(repo, name, { resumeError }, { resume: first.result.runId });
     assert.equal(out.result.status, 'ok', out.result.error);
     assert.equal(out.result.resumed, false);
-    assert.equal(out.result.fallback, 'new_thread');
+    assert.deepEqual([out.result.fallback, out.result.threadFallback], [undefined, 'new_thread']);
     assert.notEqual(out.record.threadId, first.record.threadId);
     assert.equal(out.params(p.newThread).length, 1);
     assert.match(promptOf(out), /EARLIER-PROBLEM/);
@@ -327,6 +348,26 @@ test('outside reads: the shell wrapper and package paths do not count', () => {
   }
 });
 
+test('on a Codex host Opus reviews the change with every rubric, and GPT is never started', async () => {
+  const repo = project({ settings: null });
+  const roster = ['maintainability-design', 'general-security'].map((name) => `resources/rubrics/orchestration/${name}-adversarial-rubric.md`);
+  const start = (scenario, options) => review({ cwd: repo.dir, timeout: 60, host: 'codex', ...options },
+    { command: [process.execPath, path.join(__dirname, 'fixtures/fake-claude.js'), JSON.stringify({ log: repo.log, ...scenario })], timing: harness.TIMING });
+  const first = { family: 'opus', writer: 'sol', base: 'HEAD', intent: '.tl-telar/intent.md', risk: 'normal', rubrics: roster };
+  const done = await start({ turns: [{ findings: [finding()] }] }, first);
+  assert.deepEqual([done.status, done.complete, done.findings, done.model.family], ['ok', true, [{ ...finding(), evidence: 'quoted' }], 'opus'], done.error);
+  const { prompt } = harness.readEvents(repo.log).find((event) => event.prompt);
+  assert.equal(prompt.match(/^## Extra review criteria$/gm).length, 2);
+  assert.doesNotMatch(prompt, /Extra security criteria/);
+  const again = await start({}, { resume: done.runId });
+  assert.deepEqual([again.status, again.threadFallback], ['ok', 'new_thread'], again.error);
+  const unread = await start({ turns: [{}, {}, { tools: [], findings: [finding()] }] }, first);
+  assert.deepEqual([unread.errorClass, unread.complete, unread.findings, unread.fallback], ['no_read', false, [], undefined]);
+  const before = harness.readEvents(repo.log).length;
+  const own = await start({}, { ...first, family: 'sol', writer: 'claude' });
+  assert.deepEqual([own.errorClass, own.fallback.family, harness.readEvents(repo.log).length], ['host_model', 'opus', before]);
+});
+
 test('--help prints a short usage and succeeds, also outside a repository', () => {
   for (const [script, option] of [['tl-telar-model-review', '--resume'], ['tl-telar-review-select', '--writer']]) {
     const out = spawnSync(process.execPath, [require.resolve(`../../scripts/${script}`), '--help'], { cwd: harness.SANDBOX, encoding: 'utf8' });
@@ -335,12 +376,28 @@ test('--help prints a short usage and succeeds, also outside a repository', () =
   }
 });
 
+test('the CLI takes --host, also with --resume', () => {
+  // Nothing can start here, also without the check: the project allows no provider.
+  const repo = project({ settings: null });
+  const cli = (...args) => {
+    const { status, stdout } = spawnSync(process.execPath, [require.resolve('../../scripts/tl-telar-model-review'), ...args], { cwd: repo.dir, encoding: 'utf8' });
+    return [status, JSON.parse(stdout)];
+  };
+  const first = ['--base', 'HEAD', '--intent', '.tl-telar/intent.md', '--risk', 'normal', '--family', 'sol', '--writer', 'claude'];
+  for (const [host, errorClass] of [['codex', 'host_model'], ['claude', 'not_permitted'], ['nobody', 'input_error']]) {
+    const [status, result] = cli(...first, '--host', host);
+    assert.deepEqual([status, result.errorClass], [3, errorClass], host);
+  }
+  assert.match(cli('--resume', 'nothing', '--host', 'codex')[1].error, /no readable record/);
+  assert.match(cli('--resume', 'nothing', '--family', 'sol')[1].error, /only --timeout and --host/);
+});
+
 test('the CLI reports precondition failures as JSON with exit code 3', () => {
   const cli = (cwd, ...args) => {
     const out = spawnSync(process.execPath, [require.resolve('../../scripts/tl-telar-model-review'), ...args], { cwd, encoding: 'utf8' });
     return { status: out.status, result: JSON.parse(out.stdout) };
   };
-  const repo = project({ permissions: null });
+  const repo = project({ settings: null });
   const args = ['--base', 'HEAD', '--intent', '.tl-telar/intent.md', '--risk', 'small'];
   const refused = cli(repo.dir, ...args);
   assert.equal(refused.status, 3);

@@ -42,11 +42,88 @@ const defaultText = (pkg) => fs.readFileSync(path.join(pkg, 'resources/flows.md'
 
 test('the shipped flow text is small and carries the agreed flows', () => {
   const text = defaultText(root);
-  assert.ok(text.length <= 1000, `flows.md is ${text.length} characters`);
+  assert.ok(text.length <= 1100, `flows.md is ${text.length} characters`);
   for (const flow of ['bug:', 'hotfix:', 'feature', 'planning:', 'research:', 'review:']) assert.ok(text.includes(flow), flow);
   assert.match(text, /not permission to start/);
   assert.match(text, /skipped/);
+  assert.match(text, /150k tokens, start no new large job/);
   assert.doesNotMatch(text, /flow\.md/, 'no instruction to write a state file');
+});
+
+const skill = fs.readFileSync(path.join(root, 'skills/telar-flow/SKILL.md'), 'utf8');
+
+const VERSION = /\d+\.\d+|\b(?:gpt|gemini|claude|opus|sonnet|haiku|fable|sol|astra|carbon|neon|hydrogen)[ -]?\d/i;
+
+test('the flow skill is small, names no model version and no retired setting', () => {
+  // Characters, not tokens: a fixed ceiling that keeps the text well below the agreed 4,000 tokens.
+  assert.ok(skill.length <= 6000, `SKILL.md is ${skill.length} characters`);
+  for (const name of ['GPT-5', 'Opus 5', 'gpt-6.2-sol']) assert.match(name, VERSION);
+  assert.doesNotMatch(skill, VERSION);
+  assert.doesNotMatch(skill, /external_review|gemini-free/);
+  for (const text of [skill, defaultText(root)]) assert.doesNotMatch(text, /orchestrat/i);
+});
+
+/** The flags, their values and the fixed words of a command line or of one form in a usage text. */
+function parseCommand(text) {
+  const flagPattern = /(--[a-z][a-z-]*)(?: ("?<[^>]+>"?|\.\.\.|[\w|]+))?/g;
+  const flags = [...text.matchAll(flagPattern)].map(([, flag, value]) => ({ flag, value }));
+  const required = [...text.replace(/\[[^\]]*\]/g, '').matchAll(flagPattern)].map(([, flag]) => flag);
+  const words = text.replace(flagPattern, '').replace(/<[^>]+>/g, '').match(/\w+/g) ?? [];
+  return { flags, required, words };
+}
+
+const isFixed = (value) => value !== undefined && /^[\w|]+$/.test(value);
+
+/** The forms in the usage block of a script's --help. */
+const forms = new Map();
+function formsOf(script) {
+  if (!forms.has(script)) {
+    const help = spawnSync(process.execPath, [path.join(root, 'scripts', script), '--help'], { encoding: 'utf8' });
+    assert.equal(help.status, 0, script);
+    const usage = help.stdout.split('Usage:')[1].split('\n\n')[0];
+    forms.set(script, usage.split(script).slice(1).map(parseCommand));
+  }
+  return forms.get(script);
+}
+
+/** A flag with a fixed value needs that value in the usage, unless the usage has a placeholder there. */
+const allows = (form, { flag, value }) => form.flags.some((known) => known.flag === flag
+  && (!isFixed(value) || !isFixed(known.value) || value.split('|').every((option) => known.value.split('|').includes(option))));
+
+/** What the skill says about commands and the scripts do not accept. */
+function commandProblems(text) {
+  const block = text.match(/```bash\n([\s\S]*?)```/);
+  const lines = block[1].split('\n').filter((line) => line.startsWith('node '));
+  const commands = lines.map((line) => { const [, script, args] = line.match(/"\$S\/([\w-]+\.js)"(.*)/); return { line, script, ...parseCommand(args) }; });
+  assert.ok(commands.length);
+  const problems = commands.filter(({ script, flags, required, words }) => !formsOf(script).some((form) => form.words.join() === words.join()
+    && form.required.every((flag) => required.includes(flag)) && flags.every((flag) => allows(form, flag)))).map(({ line }) => line);
+  const known = commands.flatMap(({ script }) => formsOf(script));
+  for (const flag of parseCommand(text.replace(block[0], '')).flags) if (!known.some((form) => allows(form, flag))) problems.push(`${flag.flag} ${flag.value ?? ''}`);
+  return problems;
+}
+
+test('every command and flag in the flow skill matches the --help of its script', () => {
+  assert.deepEqual(commandProblems(skill), []);
+});
+
+test('the command check notices a wrong value, word or flag and a missing required flag', () => {
+  for (const [right, wrong] of [
+    ['--role planCritic', '--role critic'], ['small|normal|risky', 'low|mid|high'], ['--reviewed-by opus', '--reviewed-by sonnet'],
+    [' --intent <file>', ''], ['" note <runId>', '" record <runId>'], ['--third', '--extra'],
+  ]) {
+    assert.ok(skill.includes(right), right);
+    assert.equal(commandProblems(skill.replace(right, wrong)).length, 1, `${right} -> ${wrong}`);
+  }
+});
+
+test('the role table names the first model and the Claude default of the catalog', () => {
+  const { roles } = JSON.parse(fs.readFileSync(path.join(root, 'resources/models/catalog.json'), 'utf8'));
+  for (const [role, label] of Object.entries({ researcher: 'Researcher', planCritic: 'Plan critic', implementer: 'Implementer: clear', reviewer: 'Reviewer, small' })) {
+    const row = skill.split('\n').find((line) => line.startsWith(`| ${label}`));
+    assert.ok(row, label);
+    for (const model of [roles[role].models[0], roles[role].claudeDefault]) assert.match(row, new RegExp(`\\b${model.split(':')[0]}\\b`, 'i'), `${role}: ${model}`);
+  }
 });
 
 test('SessionStart is registered for startup, resume, clear and compact next to the Stop hook', () => {

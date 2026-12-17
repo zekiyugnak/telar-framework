@@ -2,10 +2,12 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { constants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
 import { extname, isAbsolute, relative, resolve, sep } from "node:path";
-import { modelFamily, modelLabel } from "./model-policy.ts";
+import { approvePaid, createAsk, externalModels, piModels, tell, type AnyModel } from "./external-model.ts";
+import { codeReviewer, modelFamily, modelLabel } from "./model-policy.ts";
 import { runPlanReview } from "./plan-review.ts";
 
-const usage = "Usage: /telar-review-plan [--iteration 1|2|3] <project-relative Markdown path>";
+const usage = `Usage: /telar-review-plan [--iteration 1|2|3] [--reviewer <provider/model>] <project-relative Markdown path>
+Without --reviewer the second family is ${codeReviewer}, through Claude Code on a claude.ai subscription.`;
 const planLimit = 64 * 1024;
 
 async function loadPlan(cwd: string, path: string) {
@@ -37,62 +39,55 @@ async function loadPlan(cwd: string, path: string) {
 }
 
 export function registerPlanReview(pi: ExtensionAPI) {
-  let running = false;
+  let running: AbortController | undefined;
+  pi.on("session_shutdown", () => { running?.abort(); });
   pi.registerCommand("telar-review-plan", {
-    description: "Review a plan with three independent Pi-native Codex/Gemini reviewers",
+    description: "Review a plan with three independent reviewers of two model families (default: your Pi model and Claude Opus)",
     handler: async (args, ctx) => {
       if (!ctx.hasUI || running || !ctx.isIdle()) {
-        ctx.ui.notify("Plan review needs an idle interactive or RPC session.", "warning");
+        tell(ctx, "Plan review needs an idle interactive or RPC session.", "warning");
         return;
       }
-      const raw = args.trim();
-      const match = /^--iteration\s+([123])\s+(.+)$/s.exec(raw);
-      if (!raw || (raw.startsWith("--") && !match)) {
+      const match = /^(?:--iteration\s+([123])\s+)?(?:--reviewer\s+(\S+)\s+)?((?!--).+)$/s.exec(args.trim());
+      if (!match) {
         ctx.ui.notify(usage, "error");
         return;
       }
-      const iteration = match ? Number(match[1]) : 1;
+      const iteration = Number(match[1] ?? 1);
+      const reviewer = match[2] ?? codeReviewer;
       const primary = ctx.model;
       const family = modelFamily(primary);
       if (!primary || !family) {
-        ctx.ui.notify("Plan review requires a native Codex or Gemini model. Select one with /model.", "error");
+        ctx.ui.notify("Plan review requires a Codex or Gemini model of Pi. Select one with /model.", "error");
         return;
       }
 
-      running = true;
+      const controller = new AbortController();
+      running = controller;
       try {
-        const plan = await loadPlan(ctx.cwd, (match ? match[2] : raw).trim());
-        const available = ctx.modelRegistry.getAvailable();
-        const scope = new Set(ctx.scopedModels.map(entry => modelLabel(entry.model)));
-        const otherFamily = family === "Codex" ? "Gemini" : "Codex";
-        const other = new Map(available.filter(model => modelFamily(model) === otherFamily && (!scope.size || scope.has(modelLabel(model))))
-          .map(model => [modelLabel(model), model] as const));
-        if (!other.size) {
-          ctx.ui.notify(`No available native ${otherFamily} reviewer within this Pi session's model scope. Plan review blocked; no fallback.`, "error");
+        const plan = await loadPlan(ctx.cwd, match[3].trim());
+        const counterpart = [...externalModels(ctx.cwd), ...piModels(ctx)].find((model: AnyModel) => modelLabel(model) === reviewer);
+        if (!counterpart || modelFamily(counterpart) === family) {
+          ctx.ui.notify(`${reviewer} is not available as a reviewer of another family than ${family}. Plan review blocked; no fallback.`, "error");
           return;
         }
-        const selected = other.size === 1 ? other.keys().next().value : await ctx.ui.select(`Select a native ${otherFamily} reviewer`, [...other.keys()]);
-        const counterpart = selected ? other.get(selected) : undefined;
-        if (!counterpart) {
-          ctx.ui.notify("Plan review cancelled.", "info");
-          return;
-        }
-        const brief = await ctx.ui.input(`Original request (sent with ${plan.planPath} to ${modelLabel(primary)} and ${modelLabel(counterpart)})`);
+        const approved = await approvePaid(ctx, [primary, counterpart]);
+        const brief = approved && await ctx.ui.input(`Original request (sent with ${plan.planPath} to ${modelLabel(primary)} and ${modelLabel(counterpart)})`);
         const userRequest = brief?.trim();
-        if (!userRequest) {
-          ctx.ui.notify("Plan review cancelled: the original request is required.", "info");
+        if (!approved || !userRequest) {
+          ctx.ui.notify(approved ? "Plan review cancelled: the original request is required." : "Plan review cancelled. Nothing was sent.", "info");
           return;
         }
         if (Buffer.byteLength(userRequest) > 16 * 1024) throw new Error("The original request exceeds 16 KiB.");
 
+        const ask = createAsk(pi, ctx, ctx.cwd, approved);
+        const unavailable = new Set<string>(); // the verdict itself only says that a reviewer did not complete
         const result = await runPlanReview({ ...plan, userRequest, iteration }, { primary, counterpart }, async (model, prompt) => {
-          const deadline = AbortSignal.timeout(90_000);
-          const response = await ctx.modelRegistry.complete(model, {
-            systemPrompt: prompt.system,
-            messages: [{ role: "user", content: prompt.data, timestamp: Date.now() }],
-          }, { maxTokens: 8192, signal: ctx.signal ? AbortSignal.any([ctx.signal, deadline]) : deadline });
-          if (response.stopReason !== "stop") throw new Error("Incomplete reviewer response.");
-          return response.content.flatMap(part => part.type === "text" ? [part.text] : []).join("");
+          try { return await ask(model, prompt.system, prompt.data, { signal: controller.signal, timeout: 90_000, maxTokens: 8192, sentFiles: [plan.planPath] }); }
+          catch (error) {
+            unavailable.add(error instanceof Error ? error.message : "unknown error");
+            throw error;
+          }
         });
         const findings = [...result.all_blockers, ...result.all_advisories].map(finding =>
           `${finding.rule}: ${finding.summary}${finding.explanation ? ` ${finding.explanation}` : ""}`
@@ -101,6 +96,7 @@ export function registerPlanReview(pi: ExtensionAPI) {
           `Telar plan review — ${result.overall_verdict} (iteration ${iteration} of 3)`,
           ...result.reviewers.map(r => `${r.role}: ${r.verdict} · ${r.model}`),
           ...findings,
+          ...[...unavailable].map(reason => `No review: ${reason}`),
           "Plan text and original request only; repository contents were not verified.",
           ...(result.overall_verdict === "FAIL" ? [result.max_iterations_reached
             ? "Escalate to the plan owner; no automatic override or retry."
@@ -109,7 +105,7 @@ export function registerPlanReview(pi: ExtensionAPI) {
       } catch (error) {
         ctx.ui.notify(`Plan review blocked: ${error instanceof Error ? error.message : "unexpected error"}`, "error");
       } finally {
-        running = false;
+        running = undefined;
       }
     },
   });

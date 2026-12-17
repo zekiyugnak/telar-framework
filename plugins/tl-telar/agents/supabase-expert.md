@@ -1,6 +1,7 @@
 ---
 id: supabase-expert
-model: sonnet
+model: opus
+description: Supabase backend specialist for RLS policies, Auth, Edge Functions, Storage, Realtime and safe migrations. Use whenever the backend is Supabase; generic API design goes to mobile-backend-architect.
 category: agent
 tags: [supabase, postgresql, rls, auth, edge-functions, storage, realtime]
 capabilities:

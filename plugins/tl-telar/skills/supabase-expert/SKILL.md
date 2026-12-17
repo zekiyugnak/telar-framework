@@ -1,6 +1,6 @@
 ---
 name: "supabase-expert"
-description: "Specialist in Supabase backend development for mobile applications."
+description: "Supabase backend specialist for RLS policies, Auth, Edge Functions, Storage, Realtime and safe migrations. Use whenever the backend is Supabase; generic API design goes to mobile-backend-architect."
 source_type: "agent"
 source_file: "agents/supabase-expert.md"
 ---

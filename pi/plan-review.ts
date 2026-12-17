@@ -111,7 +111,7 @@ export async function runPlanReview<M extends ModelIdentity>(
     blocking_reviewers: failures.map(r => r.role),
     all_blockers: failures.flatMap(r => r.verdict.blockers),
     all_advisories: [...advisories.values()],
-    max_iterations_reached: input.iteration === 3,
+    max_iterations_reached: failures.length > 0 && input.iteration >= 3,
     reviewers: results.map(r => ({ role: r.role, model: r.model, verdict: r.verdict.verdict })),
   };
 }
