@@ -4,7 +4,9 @@
   "private": true,
   "description": "Telar on Pi: native Codex supervision, configurable workflows, and independent review gates",
   "license": "MIT",
-  "keywords": ["pi-package"],
+  "keywords": [
+    "pi-package"
+  ],
   "files": [
     "pi/*.ts",
     "pi/external-runner.js",
@@ -46,7 +48,9 @@
     "@earendil-works/pi-coding-agent": "*"
   },
   "pi": {
-    "extensions": ["./pi/index.ts"],
+    "extensions": [
+      "./pi/index.ts"
+    ],
     "skills": [],
     "prompts": [],
     "themes": []
