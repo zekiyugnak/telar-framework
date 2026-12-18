@@ -1,6 +1,7 @@
 ---
 id: admin-panel-architect
 model: opus
+description: Architects internal admin panels as static Vite + React SPAs on Supabase, using TanStack Router/Query/Table or Refine. Use for admin panels; public sites go to astro-web-expert, Next.js consoles to nextjs-web-expert.
 category: agent
 tags: [vite, react, tanstack-router, tanstack-query, refine, refinedev, supabase, admin-panel, rtl, i18n, web]
 capabilities:

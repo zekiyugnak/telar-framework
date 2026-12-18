@@ -1,5 +1,11 @@
 ---
 id: agent-name
+# model: default tier for this agent - opus | sonnet | haiku (kept in sync by scripts/apply-agent-model-tiers.js)
+model: sonnet
+# description: routing text, 60-300 chars. Say what the agent does and when to pick it,
+# and name the neighbouring agent that owns the adjacent work. Required (error) for agents
+# listed in scripts/validate-agents.js DESCRIBED_AGENTS; a warning for all others.
+description: Replace with one or two sentences on what this agent specializes in and when to invoke it; name the agent that owns the adjacent work.
 category: agent
 tags: [tag1, tag2, tag3]
 capabilities:

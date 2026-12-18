@@ -1,6 +1,6 @@
 ---
 name: "web-frontend-expert"
-description: "Framework-agnostic React + TypeScript specialist for general-purpose SPAs — the foundational web UI craft that any React app needs regardless of whether it runs on Next.js, Astro, Vite, or another host. Covers component "
+description: "Framework-agnostic React + TypeScript specialist for web SPAs - component architecture, state boundaries, hooks, forms, data fetching. Use when no framework-specific agent fits; Next.js, Astro and admin panels have their own."
 source_type: "agent"
 source_file: "agents/web-frontend-expert.md"
 ---

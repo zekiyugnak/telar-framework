@@ -1,15 +1,19 @@
 import { constants } from 'node:fs';
 import { lstat, mkdir, open, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { maxFileBytes, parseState, renderPlan, scopedPath, type RunState } from './orchestration.ts';
 
 export type Files = Record<string, string | null>;
 export type Checkpoint = {
-  version: 1; run: RunState; baseline: Files; accepted: Files;
-  pending?: { unit: string; before: Files; after: Files };
+  version: 1 | 2; run: RunState; baseline: Files; accepted: Files;
+  pending?: { unit: string; before: Files; after: Files; writer?: string };
+  proposed?: { unit: string; fingerprints: Record<string, string | null> };
+  repairs?: Record<string, { fingerprint: string | null; writer: string }>;
 };
 export const activePlan = '.tl-telar/plans/active-plan.md';
+export const fingerprintText = (text: string | null): string | null => text === null ? null : `sha256:${createHash('sha256').update(text).digest('hex')}`;
+const fingerprintValue = (value: unknown): boolean => value === null || (typeof value === 'string' && /^sha256:[a-f0-9]{64}$/.test(value));
 const stateFile = '.tl-telar/context/pi-orchestration.json';
 const lockFile = '.tl-telar/context/orchestration-lock.json';
 const executionState = '.tl-telar/context/execution-state.md';
@@ -108,17 +112,34 @@ export async function loadCheckpoint(root: string): Promise<Checkpoint | null> {
   const text = await readText(await projectFile(root, stateFile), 2 * 1024 * 1024);
   if (text === null) return null;
   const value = JSON.parse(text);
-  if (value?.version !== 1) throw new Error('Unsupported Pi orchestration checkpoint.');
+  if (value?.version !== 1 && value?.version !== 2) throw new Error('Unsupported Pi orchestration checkpoint.');
   const run = parseState(value.run);
   const allowed = new Set(run.plan.units.flatMap(unit => unit.file_scope));
-  const result: Checkpoint = { version: 1, run, baseline: fileMap(value.baseline, allowed, true), accepted: fileMap(value.accepted, allowed, true) };
+  if (value.version === 2 && (!run.policy || !run.writers)) throw new Error('Checkpoint is missing its workflow policy or writer record.');
+  const result: Checkpoint = { version: value.version, run, baseline: fileMap(value.baseline, allowed, true), accepted: fileMap(value.accepted, allowed, true) };
   if (value.pending !== undefined) {
     const pending = value.pending;
     if (!pending || run.phase !== 'implement' || pending.unit !== run.current) throw new Error('Invalid pending write journal.');
     const unitPaths = new Set(run.plan.units.find(unit => unit.id === pending.unit)!.file_scope);
     const after = fileMap(pending.after, unitPaths);
     if (!Object.keys(after).length || Object.values(after).includes(null)) throw new Error('Invalid pending writes.');
-    result.pending = { unit: pending.unit, after, before: fileMap(pending.before, unitPaths, true) };
+    if (value.version === 2 && (!pending.writer || !run.writers?.[pending.unit]?.includes(pending.writer))) throw new Error('Pending writes have no recorded author.');
+    result.pending = { unit: pending.unit, after, before: fileMap(pending.before, unitPaths, true), ...(value.version === 2 ? { writer: pending.writer } : {}) };
+  }
+  if (value.proposed !== undefined) {
+    const proposal = value.proposed;
+    const unit = run.plan.units.find(entry => entry.id === run.current);
+    if (!unit || !['review', 'validate'].includes(run.phase) || proposal?.unit !== unit.id || !proposal.fingerprints || typeof proposal.fingerprints !== 'object'
+      || Object.keys(proposal.fingerprints).length !== unit.file_scope.length || !unit.file_scope.every(name => Object.hasOwn(proposal.fingerprints, name) && fingerprintValue(proposal.fingerprints[name]))) throw new Error('Invalid proposal fingerprints.');
+    result.proposed = { unit: unit.id, fingerprints: proposal.fingerprints };
+  }
+  if (value.version === 2 && ['review', 'validate'].includes(run.phase) && !result.proposed) throw new Error('This checkpoint has no candidate fingerprints; its current write cannot be verified.');
+  if (value.repairs !== undefined) {
+    if (run.phase !== 'final' || !value.repairs || typeof value.repairs !== 'object' || Array.isArray(value.repairs) || Object.entries(value.repairs).some(([name, proof]) => {
+      const repair = proof as { fingerprint?: unknown; writer?: unknown } | null;
+      return !allowed.has(name) || !repair || !fingerprintValue(repair.fingerprint) || typeof repair.writer !== 'string' || !run.plan.units.some(unit => unit.file_scope.includes(name) && run.writers?.[unit.id]?.includes(repair.writer as string));
+    })) throw new Error('Invalid final repair provenance.');
+    result.repairs = value.repairs;
   }
   return result;
 }
@@ -133,7 +154,7 @@ export async function saveCheckpoint(root: string, checkpoint: Checkpoint) {
   // JSON is the source of truth. Markdown projections can be recreated on resume.
   await atomicWrite(await projectFile(root, stateFile, true), JSON.stringify(checkpoint, null, 2) + '\n', 0o600);
   await atomicWrite(await projectFile(root, activePlan, true), renderPlan(run), 0o600);
-  const rows = run.plan.units.map(u => `| ${u.id} | ${run.completed.includes(u.id) ? 'COMPLETE' : run.current === u.id ? 'IN-PROGRESS' : 'PENDING'} | ${run.current === u.id ? run.phase.toUpperCase() : '—'} | 0 | ${run.primary} |`);
+  const rows = run.plan.units.map(u => `| ${u.id} | ${run.completed.includes(u.id) ? 'COMPLETE' : run.current === u.id ? 'IN-PROGRESS' : 'PENDING'} | ${run.current === u.id ? run.phase.toUpperCase() : '—'} | 0 | ${run.writers?.[u.id]?.join(', ') ?? run.primary} |`);
   const md = ['# Execution State', '<!-- owner: pi -->', `Phase: ${run.phase}`, '', '## Work Unit Status', '| WU | Status | Phase | Retries | Developer Model |', '| --- | --- | --- | --- | --- |', ...rows, ''].join('\n');
   await atomicWrite(await projectFile(root, executionState, true), md, 0o600);
 }

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { runPlanReview } from '../../pi/plan-review.ts';
 
@@ -67,6 +68,39 @@ test('valid blockers are preserved and iteration three requests escalation', asy
   assert.equal(result.overall_verdict, 'FAIL');
   assert.deepEqual(result.all_blockers, [finding]);
   assert.equal(result.max_iterations_reached, true);
+});
+
+// One rule for the Pi gate, the Workflow script and the prose skill: the limit is reached only
+// when the third iteration FAILs. A PASS in iteration three needs no escalation.
+const limitCases = [[1, 'PASS', false], [1, 'FAIL', false], [2, 'FAIL', false], [3, 'PASS', false], [3, 'FAIL', true]] as const;
+
+test('the iteration limit is reached only by a FAIL in iteration three', async () => {
+  for (const [iteration, outcome, reached] of limitCases) {
+    const result = await runPlanReview({ ...input, iteration }, { primary: codex, counterpart: gemini }, async (_model, review) => {
+      if (outcome === 'FAIL' && review.role === 'completeness') throw new Error('no verdict');
+      return JSON.stringify(verdict(review.role, iteration));
+    });
+    assert.equal(result.overall_verdict, outcome);
+    assert.equal(result.max_iterations_reached, reached, `${outcome} in iteration ${iteration}`);
+  }
+});
+
+test('the Workflow script and the prose skill use the same iteration limit', async () => {
+  const gate = new URL('../../skills/orchestration/plan-review-gate/', import.meta.url);
+  // The Workflow runtime supplies these globals and wraps the body, hence the top-level return.
+  const source = readFileSync(new URL('workflow/plan-review.mjs', gate), 'utf8').replace('export const meta', 'const meta');
+  const AsyncFunction = (async () => {}).constructor as new (...args: string[]) => (...args: unknown[]) => Promise<{ overall_verdict: string; max_iterations_reached: boolean }>;
+  const workflow = new AsyncFunction('args', 'agent', 'parallel', 'phase', 'log', source);
+  const run = (planText: string, iteration: number, outcome: string) => workflow({ planText, userRequest: input.userRequest, iteration },
+    async () => ({ verdict: outcome, blockers: [], advisories: [] }), (jobs: (() => Promise<unknown>)[]) => Promise.all(jobs.map(job => job())), () => {}, () => {});
+  for (const [iteration, outcome, reached] of limitCases) {
+    const result = await run(input.planText, iteration, outcome);
+    assert.equal(result.overall_verdict, outcome);
+    assert.equal(result.max_iterations_reached, reached, `workflow: ${outcome} in iteration ${iteration}`);
+  }
+  assert.equal((await run('stub', 3, 'PASS')).max_iterations_reached, true, 'an empty plan is a FAIL');
+  assert.equal((await run('stub', 2, 'PASS')).max_iterations_reached, false);
+  assert.match(readFileSync(new URL('SKILL.md', gate), 'utf8'), /"max_iterations_reached": <true only if overall_verdict is FAIL and iteration >= 3>/);
 });
 
 test('invalid advisory evidence cannot silently accompany a PASS', async () => {

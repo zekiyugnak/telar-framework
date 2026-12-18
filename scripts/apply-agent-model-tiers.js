@@ -9,7 +9,10 @@
  * 41 assignments consistent and re-appliable (idempotent).
  *
  * Policy (balanced, default Sonnet):
- *   - opus:   deep architecture / adversarial / security / backend reasoning
+ *   - opus:   deep architecture / adversarial / security / backend reasoning,
+ *             plus the builder/designer experts that write most of the code
+ *             (supabase, flutter, web/mobile UI-UX, screen builders, web-frontend,
+ *             web-design-system). These are defaults; a caller can still override.
  *   - haiku:  clearly-mechanical roles (dedup / tagging)
  *   - sonnet: everything else (default)
  *
@@ -30,6 +33,14 @@ const OPUS = new Set([
   'rust-service-architect',
   'admin-panel-architect',
   'web-security-architect',
+  'web-design-system-architect',
+  'supabase-expert',
+  'flutter-expert',
+  'web-ui-ux-specialist',
+  'web-screen-builder',
+  'mobile-screen-builder',
+  'web-frontend-expert',
+  'mobile-ui-ux-specialist',
   'orchestrator', // documentary — session-governed at runtime
 ]);
 
@@ -43,6 +54,13 @@ function tierFor(name) {
   if (OPUS.has(name)) return 'opus';
   if (HAIKU.has(name)) return 'haiku';
   return 'sonnet';
+}
+
+// `--check`: report what would change and exit 1, without writing anything.
+const CHECK = process.argv.includes('--check');
+
+function write(full, lines) {
+  if (!CHECK) fs.writeFileSync(full, lines.join('\n'));
 }
 
 function main() {
@@ -86,7 +104,7 @@ function main() {
       }
       if (current !== tier) {
         lines[modelIdx] = `model: ${tier}`;
-        fs.writeFileSync(full, lines.join('\n'));
+        write(full, lines);
         changed += 1;
       } else {
         already += 1;
@@ -96,13 +114,14 @@ function main() {
 
     // Insert `model: <tier>` immediately after the id: line.
     lines.splice(idIdx + 1, 0, `model: ${tier}`);
-    fs.writeFileSync(full, lines.join('\n'));
+    write(full, lines);
     changed += 1;
   }
 
   console.log(`Agents processed: ${files.length}`);
   console.log(`  written: ${changed}, already-correct: ${already}`);
   console.log(`  tiers -> opus: ${dist.opus}, sonnet: ${dist.sonnet}, haiku: ${dist.haiku}`);
+  if (CHECK && changed > 0) process.exitCode = 1;
 }
 
 main();

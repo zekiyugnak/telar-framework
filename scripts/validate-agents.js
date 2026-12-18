@@ -16,6 +16,26 @@ const AGENTS_DIR = path.join(__dirname, '..', 'agents');
 
 const REQUIRED_FRONTMATTER = ['id', 'category', 'tags', 'capabilities', 'useWhen'];
 
+// The most-used experts must carry a routing description (60-300 chars) so
+// Claude Code can pick them on its own. A missing or out-of-range description
+// is an error for these; for every other agent it is only a warning.
+const DESCRIBED_AGENTS = new Set([
+  'supabase-expert',
+  'flutter-expert',
+  'web-ui-ux-specialist',
+  'admin-panel-architect',
+  'web-screen-builder',
+  'mobile-screen-builder',
+  'mobile-e2e-testing-expert',
+  'web-frontend-expert',
+  'web-design-system-architect',
+  'mobile-ui-ux-specialist',
+  'mobile-unit-testing-expert',
+  'okf-knowledge-curator',
+]);
+const DESCRIPTION_MIN = 60;
+const DESCRIPTION_MAX = 300;
+
 let errors = 0;
 let warnings = 0;
 let filesChecked = 0;
@@ -88,6 +108,16 @@ function validateAgent(filePath) {
     if (!(field in frontmatter)) {
       log('ERROR', fileName, `Missing required frontmatter field: ${field}`);
     }
+  }
+
+  // Check description (routing text)
+  const required = DESCRIBED_AGENTS.has(path.basename(fileName, '.md'));
+  const level = required ? 'ERROR' : 'WARN';
+  const description = typeof frontmatter.description === 'string' ? frontmatter.description.trim() : '';
+  if (!description) {
+    log(level, fileName, 'Missing frontmatter description');
+  } else if (description.length < DESCRIPTION_MIN || description.length > DESCRIPTION_MAX) {
+    log(level, fileName, `description must be ${DESCRIPTION_MIN}-${DESCRIPTION_MAX} chars, got ${description.length}`);
   }
 
   // Check category

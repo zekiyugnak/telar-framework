@@ -1,6 +1,6 @@
 ---
 name: "web-ui-ux-specialist"
-description: "Expert in building responsive, accessible, localizable web interfaces on Vite + React 19 + TypeScript with shadcn/ui, Radix, Tailwind v4, react-hook-form + zod, and react-intl. Owns the visual and interaction layer: layo"
+description: "Designs web UI with shadcn/Radix and Tailwind (Vite + React SPAs) - layout, forms, loading/empty/error states, RTL. Next.js SSR consoles go to nextjs-web-expert, Astro sites to astro-web-expert, mobile UI to mobile-ui-ux-specialist."
 source_type: "agent"
 source_file: "agents/web-ui-ux-specialist.md"
 ---

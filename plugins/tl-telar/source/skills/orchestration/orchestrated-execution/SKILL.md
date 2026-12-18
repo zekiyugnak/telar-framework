@@ -51,6 +51,13 @@ BASELINE=".tl-telar/context/wu-<id>-baseline.tsv"
 # never recapture — otherwise a stray out-of-scope file from a failed attempt
 # would be reclassified as pre-existing and escape the scope check.
 if [[ ! -f "$BASELINE" ]]; then
+  # The commit where this WU starts. An external implementer commits its work, so the
+  # second review needs it as --base (Phase 3).
+  git rev-parse HEAD > ".tl-telar/context/wu-<id>-base.txt"
+  # A project that was set up with an older version does not ignore this file yet. Other WUs would then
+  # see it as an out-of-scope change, and `git add -A` would commit it.
+  git check-ignore -q ".tl-telar/context/wu-<id>-base.txt" \
+    || echo "missing in .gitignore: .tl-telar/context/wu-*-base.txt"
   # For every already-dirty path (tracked-modified, staged, deleted, or untracked),
   # record "path<TAB>state" BEFORE this WU's implementer touches anything.
   # state = content hash for existing files, or the literal __DELETED__ for a
@@ -72,6 +79,8 @@ if [[ ! -f "$BASELINE" ]]; then
 fi
 ```
 
+If the block prints `missing in .gitignore: ...`, show it to the user and add that line to `.gitignore` (the boot reconcile in `agents/orchestrator.md` and `/tl-telar:setup-orchestration` add it as well). Then, still before the implementer starts, delete this WU's `baseline.tsv` and run the block once more, so that the change of `.gitignore` belongs to the baseline and not to the WU.
+
 The baseline records what earlier WUs (or pre-existing user edits) had already changed — including deletions — and the exact state at that moment. Phase 2 and Phase 4 attribute a file to THIS WU when its path is new OR its state (content hash, or deleted-ness) differs from the baseline. This correctly handles: edits to already-dirty files, this WU's own deletions, and ignoring a prior WU's deletion.
 
 **Sequential-overlap note.** The Work Unit schema forbids overlapping `file_scope` only for *parallel* WUs. Sequential WUs may legitimately touch the same file (e.g., WU-001 creates `RootStack.tsx`, WU-003 adds a route to it). The content-aware baseline handles this: WU-003's edit changes the hash, so it's attributed to WU-003 and checked against WU-003's `file_scope`. If WU-003's scope doesn't include that file, it correctly FAILs — which is the desired behavior.
@@ -85,7 +94,7 @@ Then dispatch a fresh `Task()` implementer subagent (this requires the 4-phase l
 
 The implementer reports back. Status DONE → Phase 2. Status BLOCKED → escalate immediately.
 
-**Developer-model recording (cross-model review wiring).** Before transitioning to Phase 2, append the implementer's model identity to `.tl-telar/context/execution-state.md` under the WU's row, `Developer Model` column (the "developer" role — formerly "writer"). Values: `claude` (the default when the implementer was spawned as Task()) or the adapter name it was dispatched to via tl-telar-external-tools.sh (`codex`, `gemini`, `kimi`, …). This is read by Phase 3's cross-model selection logic to exclude the developer from the reviewer pool.
+**Developer-model recording (cross-model review wiring).** Before transitioning to Phase 2, append the implementer's model identity to `.tl-telar/context/execution-state.md` under the WU's row, `Developer Model` column (the "developer" role — formerly "writer"). Values: `claude` (the default when the implementer was spawned as Task()) or the adapter name it was dispatched to via tl-telar-external-tools.sh (`kimi`, `gemini`, …; Codex writes no code there). On a Codex host, where Codex itself implements, it is `codex`. This is read by Phase 3's cross-model selection logic to exclude the developer from the reviewer pool.
 
 ### Phase 2: VALIDATE (orchestrator-run, never delegated)
 
@@ -171,11 +180,17 @@ Load `skills/orchestration/adversarial-code-review` (the SIDECAR — see master 
 - **enabled: false (default):** Review 1 only — spawn the risk-tier-scaled fresh Claude `Task()` roster (sub-spec 2 behavior, now sized by `risk_tier`).
 - **enabled: true:** run BOTH reviews; BOTH must PASS:
   - **Review 1 (always):** the same fresh Claude reviewer roster as above.
-  - **Review 2 (additive, on top of Review 1):** ONE additional review of the WU diff by a model distinct from the writer AND from Claude (per `cross_model_review.matrix`), dispatched via `scripts/tl-telar-external-tools.sh dispatch --task review --tool <model> --worktree <repo> --rubric-file <rubric> --spec-file <wu-spec>`.
+  - **Review 2 (additive, on top of Review 1):** ONE additional review of the WU diff by a model distinct from the writer AND from Claude (per `cross_model_review.matrix`), dispatched via `scripts/tl-telar-external-tools.sh dispatch --task review --tool <model> --worktree <WU worktree, or the repo without isolation> --base <commit in wu-<id>-base.txt> --rubric-file <rubric> --spec-file <wu-spec> --paths <file_scope entry> [--paths ...] --risk-tier <WU risk_tier>`. Without `--base` only uncommitted work is reviewed. If `wu-<id>-base.txt` is missing, do not guess a commit and do not leave `--base` out: ask the owner where the WU started. `--paths` takes files and directories, no patterns; leave out an entry that the WU planned but did not create, because a path that matches nothing is an `input_error`.
+  - Never pick a tool that `health` marks with `paid: true`; ask the owner instead.
   - If no distinct second-review model is available (disabled/unhealthy/over-budget), apply `cross_model_review.on_unavailable` (default `block`): `block` → STOP + escalate (the required second review cannot run; do NOT pass on Review 1 alone); `warn_and_proceed` → skip Review 2, proceed on Review 1, record a LOUD downgrade. NEVER a silent skip. See `adversarial-code-review` → "Required-mode enforcement".
 - Aggregate: any FAIL from Review 1 OR Review 2 → overall FAIL.
 
-**Verdict extraction (cross-model).** When a reviewer was an external adapter, the dispatcher's envelope's `raw_log` field contains the model's response. Run `scripts/tl-telar-external-tools.sh parse-verdict <envelope-file>` to extract `{verdict, issues[]}` from the raw_log. When `verdict: "UNKNOWN"` (parser couldn't extract), treat as FAIL with synthetic blocker `{rule: "X1-parse-failure", summary: "Adapter returned unparseable verdict"}`.
+**Verdict extraction (cross-model).** When a reviewer was an external adapter, the dispatcher's envelope's `raw_log` field contains the model's response. Run `scripts/tl-telar-external-tools.sh parse-verdict <envelope-file>` to extract `{verdict, issues[], base, warnings[]}`.
+
+- A `PASS` counts only when `base` is the commit in `wu-<id>-base.txt`. Read `warnings` as well: they say when the commits of the WU may not have been part of the review.
+- `UNKNOWN` with `error_type`: the review was not done; apply `on_unavailable`, do not loop back to Phase 1 (`input_error`: correct the command and dispatch again).
+- `UNKNOWN` without `error_type`: treat as FAIL with synthetic blocker `X1-parse-failure`.
+- `review_incomplete` for a binary file: see `adversarial-code-review` → "A WU with a binary file".
 
 - **Overall PASS**: proceed to Phase 4.
 - **Overall FAIL**: increment retry count, announce blockers, loop back to Phase 1 with the failure summary. NEW implementer Task() — never reuse the prior one.
@@ -195,7 +210,7 @@ The implementer subagent does NOT commit. The orchestrator agent itself:
 3. Update `.tl-telar/context/execution-state.md` marking WU status COMPLETE / phase COMMITTED.
 3a. **Update `.tl-telar/context/project-context.md` (sub-spec 4 wiring)**: read or create from the template at `resources/templates/orchestration/project-context.md`; append a row to the **Completed Work Units** table (`| WU-<id> | <title> | <key files> | <new services/modules> |`); if new patterns emerged, add a bullet under **Established Patterns**. File is git-ignored per §2.7a — orchestrator scratchpad, NOT a durable artifact, but recovery and subsequent WU implementers read it for cross-WU coherence.
 3b. **Conditional `/tl-telar:self-reflect` (sub-spec 5 wiring).** Fire the self-reflect skill here when EITHER (a) this is a single-WU run (the orchestrator's plan decomposed into exactly one WU and this is it), OR (b) `.tl-telar-thresholds.json` → `enforcement.self_reflect_per_wu == true`. The orchestrator agent's Step 7.5 handles the multi-WU-without-opt-in case (one capture pre-PR); this Phase 4 hook handles the other two cases. If neither condition holds, SKIP and let Step 7.5 cover it post-WU-loop. The single-WU case is detected by: `.tl-telar/plans/active-plan.md` lists exactly one WU AND this WU's status flipped to COMPLETE in step 3.
-4. Remove this WU's baseline artifacts (`.tl-telar/context/wu-<id>-baseline.tsv`, `wu-<id>-changes.txt`) — they were per-WU scratch. (All under `.tl-telar/context/`, already git-ignored per §2.7a, so this is hygiene not correctness.)
+4. Remove this WU's baseline artifacts (`.tl-telar/context/wu-<id>-baseline.tsv`, `wu-<id>-base.txt`, `wu-<id>-changes.txt`) — they were per-WU scratch. (All under `.tl-telar/context/`, already git-ignored per §2.7a, so this is hygiene not correctness.)
 5. If WU `checkpoint: true`: when `autonomy.cycle = interactive` (default), present a checkpoint report and WAIT for user. When `autonomy.cycle = unattended`, do NOT pause — the human validation was hoisted to the orchestrator's Step 5a plan-readiness pre-flight; proceed using the pre-approved artifact (see `agents/orchestrator.md` → "Autonomy model"). A checkpoint reached in unattended mode with no pre-flight artifact is a pre-flight defect: STOP and report, do not guess.
 
 ## Anti-patterns (do NOT do these)

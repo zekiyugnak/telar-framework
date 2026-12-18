@@ -1,6 +1,7 @@
 ---
 id: mobile-e2e-testing-expert
 model: sonnet
+description: Writes and fixes end-to-end tests for React Native and Flutter apps (Detox, Maestro, integration_test). Use for device-level user journeys; browser tests go to web-e2e-testing-expert, unit tests to mobile-unit-testing-expert.
 category: agent
 tags: [e2e, detox, maestro, appium, integration-testing, automation, visual-regression]
 capabilities:

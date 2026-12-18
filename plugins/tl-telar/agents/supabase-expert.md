@@ -1,6 +1,7 @@
 ---
 id: supabase-expert
-model: sonnet
+model: opus
+description: Supabase-side specialist for schema, RLS policies, Auth config, Edge Functions, Storage, Realtime and migrations. Client UI goes to the platform experts; generic API design to mobile-backend-architect.
 category: agent
 tags: [supabase, postgresql, rls, auth, edge-functions, storage, realtime]
 capabilities:

@@ -1,4 +1,4 @@
-# Telar v0.19.0
+# Telar v0.20.0
 
 Agentic engineering framework for Claude Code, spanning cross-platform apps end to end: mobile (React Native, Flutter, native bridges), web (Astro, Next.js/Tailwind/shadcn, Vite/TanStack admin panels), Rust service layers, and desktop. Not mobile-only — the orchestration, reviewer roster, and rubrics are stack-aware across every domain. The per-WU reviewer roster is also **risk-tiered**: rigor is front-loaded into planning, so implementation review stays thin for low-risk work and escalates only where risk warrants it.
 
@@ -71,7 +71,7 @@ The recommended workflow for building features:
 
 ## Skill Discovery
 
-**133 skills** including:
+**135 skills** including:
 
 - **Blueprints** (`skills/blueprints/`): auth-flow, crud-list, chat-feature, settings-screen, onboarding-flow
 - **Astro**: astro-seo-og, astro-content-performance
@@ -90,7 +90,8 @@ The recommended workflow for building features:
   - `prime` — KB retrieval primer; emits 5-category facts (orchestration namespace, sub-spec 5)
   - `self-reflect` — 3-phase KB capture with user-approval gate (orchestration namespace, sub-spec 5)
   - `design-review-gate` — 6-reviewer collaborative gate on RESEARCH.md/design docs (PM/Architect/Designer/Security-Design/CTO/Mobile-Platform) (orchestration namespace, sub-spec 6)
-  - `external-tools` — Layer A/B external AI delegation (Codex/Gemini adapters + dispatcher); Phase β, disabled by default (orchestration namespace, sub-spec 7)
+  - `external-tools` — Layer A/B external AI delegation (Codex/Gemini adapters + dispatcher); optional, disabled by default, subscriptions only unless the owner opts in a tool paid by use (orchestration namespace, sub-spec 7)
+  - `telar-flow` — who does what in a job: default model per role, reviewers by risk, commands for the optional external models (`~/.telar/models.json`), context rules
 - **Knowledge (OKF)**: `okf-knowledge-authoring` — author/maintain `docs/knowledge/` concepts (OKF format + one-way authority + PII contract); paired with the `okf-knowledge-curator` agent
 - **Quality**: `clean-code` — literature-grounded DRY/SOLID/reuse authoring contract (Metz wrong-abstraction test + do-not-over-apply guardrails); enforced by the always-on Maintainability reviewer
 - **Requirements**: requirements-gather, requirements-traceability, update-requirement (command)
@@ -128,7 +129,14 @@ The recommended workflow for building features:
 | `scripts/tl-telar-fetch-pr-comments.ts` | Pure data fetcher for PR comments (CodeRabbit / Bugbot / Greptile / Copilot / human). Writes `.tl-telar/temp/pr-comments.json`. Phase A of `/tl-telar:self-reflect`. Graceful degrade when no `gh auth`. |
 | `scripts/tl-telar-self-reflect.sh` | Phase A/B/C driver for `/tl-telar:self-reflect`. Phase A: harvest PR comments via the fetcher above; Phase B/C handed off to the LLM via the skill prompt. |
 | `scripts/tl-telar-wu-scheduler.js` | Pure WU readiness scheduler for `/tl-telar:orchestrate`. Reads `.tl-telar/plans/active-plan.md` + `.tl-telar/context/execution-state.md`, returns JSON `{ready, blocked, running, occupied_files, plan_warnings}` — the WUs whose `deps` are COMPLETE and whose `file_scope` is disjoint from every running WU, bounded by `execution.max_parallel_wus` (default 3). Deadlock-free (atomic all-or-nothing file-set acquisition); flags ambiguous plans (two dep-unordered WUs writing the same path). |
-| `scripts/tl-telar-external-tools.sh` | Layer B dispatcher: dispatch/health/budget-status/parse-verdict/**resolve-role** subcommands. **Config-driven routing** — the valid tool set is the `adapters.*` keys (no hardcoded `codex\|gemini`); `--tool auto` walks `routing.escalation_order`. **`resolve-role`** maps a pipeline role (`architect\|moderator\|developer\|reviewer\|tester`) to its model(s)+effort via `routing.roles`+`models_registry`. Real YAML parsing (yq or python3+PyYAML), budget ledger with fail-closed circuit breakers. |
+| `scripts/tl-telar-external-tools.sh` | Layer B dispatcher: dispatch/health/budget-status/parse-verdict/**resolve-role** subcommands. **Config-driven routing** — the valid tool set is the `adapters.*` keys; `--tool auto` walks `routing.escalation_order` and never picks a tool paid by use. `enabled: true` in the YAML opens nothing alone: `~/.telar/models.json` and the project permission are needed too. No API key reaches a child process unless the owner opted in that one tool (`paidRouteOptIn`). Review needs `--base` for committed work. Budget ledger reserves the cap before a paid call. Real YAML parsing (yq or python3+PyYAML). |
+| `scripts/tl-telar-models.js` | Provider settings: `~/.telar/models.json` (user: enable, plans, quota, program, roles) plus the git-ignored `.tl-telar/models.json` (project permission). `check` prints what applies. Claude is the fixed base; every other provider is off by default. |
+| `scripts/tl-telar-model-run.js` | Shared runner for external models: sign-in, plan and quota checks, run records in `.tl-telar/runs/`, and `fallback` to a Claude model when a provider cannot be used. Library, no command line. |
+| `scripts/tl-telar-model-review.js` | Read-only review of one change by an external model (Codex, Gemini); `--resume <runId>`. |
+| `scripts/tl-telar-review-select.js` | Picks reviewers and rubrics by risk and writer family; `--host claude\|codex\|pi`. |
+| `scripts/tl-telar-model-ask.js` | `--role researcher` (question only, sourced claims) and `--role planCritic` (plan file, needs `read`). |
+| `scripts/tl-telar-model-write.js` | Sol writes code in a copy and returns a patch; `--apply <runId> --reviewed-by opus`, `--revert`, `--resume`. Off by default, needs the `write` permission. |
+| `scripts/tl-telar-runs.js` | Summary of `.tl-telar/runs/*.json` (runs, errors, tokens, quota); `note` records how findings turned out. External runs only. |
 | `scripts/estimate-cost.sh` | USD estimator for external adapter invocations. Reads per-adapter `pricing` from `external-tools.yaml` (model-agnostic); **fail-closed** on unknown/undeclared pricing (records the conservative per-task cap, never a silent $0). |
 | `scripts/tl-telar-cc-features.sh` | Deterministic `cc_features` gating resolver. `resolve`/`decision` subcommands read `cc_features.*` from `external-tools.yaml`, take the runtime capability probe result, and emit `active｜fallback｜blocked` (fail-closed: `active` requires the probe to confirm the capability). Called by the plan-review gate and orchestrator Step 5b so gating is one tested path, not prose. |
 

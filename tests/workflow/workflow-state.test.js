@@ -32,6 +32,19 @@ test('baseline preserves pre-existing dirt and detects content, deletion and ind
   assert.deepEqual(changes(before, after), ['tracked.txt', 'untracked.txt']);
 }));
 
+test('a tracked directory replaced by a same-named file is a change, not an ENOTDIR crash', () => fixture((cwd, git) => {
+  fs.mkdirSync(path.join(cwd, 'dir/sub'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, 'dir/a.txt'), 'A');
+  fs.writeFileSync(path.join(cwd, 'dir/sub/b.txt'), 'B');
+  git('add', 'dir');
+  const before = snapshot(cwd);
+  fs.rmSync(path.join(cwd, 'dir'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, 'dir'), 'now a file');
+  const after = snapshot(cwd); // must not throw ENOTDIR (direct child and nested child)
+  assert.notEqual(after.candidate, before.candidate);
+  assert.deepEqual(changes(before, after), ['dir', 'dir/a.txt', 'dir/sub/b.txt']);
+}));
+
 test('source-bearing checkpoint must be ignored and not staged', () => fixture((cwd, git) => {
   const rel = '.tl-telar/context/pi-orchestration.json';
   requirePrivateState(cwd, rel);

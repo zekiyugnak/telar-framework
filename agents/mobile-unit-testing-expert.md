@@ -1,6 +1,7 @@
 ---
 id: mobile-unit-testing-expert
 model: sonnet
+description: Writes unit and component tests for React Native (Jest) and Flutter apps - mocks, coverage, test structure. Use for unit-level tests; device journeys go to mobile-e2e-testing-expert.
 category: agent
 tags: [testing, jest, react-native-testing-library, flutter-test, mocking, snapshot, coverage]
 capabilities:

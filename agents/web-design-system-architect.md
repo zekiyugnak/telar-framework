@@ -1,6 +1,7 @@
 ---
 id: web-design-system-architect
 model: opus
+description: Owns the web design system - Tailwind v4 @theme tokens, CSS variables, shadcn theming, dark mode, whitelabel themes and the shared web/Flutter token source. Use for web tokens; mobile uses mobile-design-system-architect.
 category: agent
 tags: [design-system, tokens, tailwind, shadcn, css-variables, theming, web, cross-platform]
 capabilities:

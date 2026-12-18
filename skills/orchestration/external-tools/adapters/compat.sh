@@ -3,10 +3,15 @@
 #
 # NOT adapted from metaswarm — original to Telar. It reuses the metaswarm-derived
 # _common.sh contract (parse_args/safe_invoke/emit_json/…) but is a first-party file,
-# so it is free to change (unlike the vendored codex.sh/gemini.sh/_common.sh). The
-# per-provider cost extractor lives HERE (extract_cost_compat), NOT in the vendored
-# _common.sh — that is the deliberate resolution of the "don't modify vendored
-# adapters" constraint for onboarding new providers.
+# so it is free to change (unlike the vendored _common.sh). The per-provider cost
+# extractor lives HERE (extract_cost_compat), NOT in the vendored _common.sh.
+#
+# PAID BY USE, OFF BY DEFAULT
+#   The endpoint is paid with an API key. implement and review only run when the owner opted in
+#   for this one tool, with this endpoint and this key variable, in ~/.telar/models.json:
+#       {"providers":{"<name>":{"enabled":true,"paidRouteOptIn":true,"baseUrl":"<url>","authEnvVar":"<ENV>"}}}
+#   and allowed it for the project in .tl-telar/models.json. --base-url and --auth-env-var must be
+#   exactly these two values. Nothing ever falls back to it.
 #
 # HOW IT WORKS
 #   A raw messages API cannot autonomously edit files. To get a non-Claude model to
@@ -31,18 +36,22 @@
 # Commands:
 #   health     Binary present + endpoint configured + auth token env var set
 #   implement  Drive claude headless with autonomous edits on a worktree branch
-#   review     Drive claude headless (no edits) to review a diff against rubric/spec
+#   review     Drive claude headless (no edits) to review a diff against rubric/spec, in an empty directory:
+#              in the worktree the model could read files that the secret checks keep out of the diff
 #
 # Usage (invoked by the Layer-B dispatcher, which supplies the compat-specific flags):
 #   compat.sh health    --tool-name <name> --base-url <url> --auth-env-var <ENV> [--api-style anthropic]
 #   compat.sh implement --tool-name <name> --base-url <url> --auth-env-var <ENV> --worktree <path> --prompt-file <path> [--model M] [--timeout S] [--attempt N] [--context-dir <dir>]
-#   compat.sh review    --tool-name <name> --base-url <url> --auth-env-var <ENV> --worktree <path> --rubric-file <path> --spec-file <path> [--model M] [--timeout S] [--attempt N]
+#   compat.sh review    --tool-name <name> --base-url <url> --auth-env-var <ENV> --worktree <path> --rubric-file <path> --spec-file <path> [--base <commit>] [--paths <path>]... [--model M] [--timeout S] [--attempt N]
 
 set -euo pipefail
 
-# Locate _common.sh via BASH_SOURCE (works whether this file is executed OR sourced
-# by a unit test — $0 would point at the sourcing shell, not this file).
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_common.sh"
+# Locate the helpers via BASH_SOURCE (works whether this file is executed OR sourced
+# by a unit test — $0 would point at the sourcing shell, not this file). _telar.sh also keeps the
+# keys from every child process; only run_claude hands one on, and only to the CLI.
+COMPAT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$COMPAT_DIR/_common.sh"
+source "$COMPAT_DIR/_telar.sh"
 
 # The underlying agentic CLI. Overridable for tests via COMPAT_CLI_CMD.
 CLAUDE_CMD="${COMPAT_CLI_CMD:-claude}"
@@ -60,7 +69,7 @@ parse_compat_args() {
   COMPAT_BASE_URL=""
   COMPAT_AUTH_ENV_VAR=""
   COMPAT_API_STYLE="anthropic"
-  local prev=""
+  local prev="" arg
   for arg in "$@"; do
     case "$prev" in
       --tool-name)    COMPAT_TOOL_NAME="$arg" ;;
@@ -69,6 +78,42 @@ parse_compat_args() {
       --api-style)    COMPAT_API_STYLE="$arg" ;;
     esac
     prev="$arg"
+  done
+  # Anything but a plain name would be evaluated by the ${!name} lookups below.
+  [[ "$COMPAT_AUTH_ENV_VAR" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || COMPAT_AUTH_ENV_VAR=""
+  # _telar.sh only knows usual names of keys; this one can have any name.
+  if [[ -n "$COMPAT_AUTH_ENV_VAR" ]]; then export -n "$COMPAT_AUTH_ENV_VAR"; fi
+}
+
+# ---------------------------------------------------------------------------
+# require_paid_route <task> — stops unless the owner opted in for exactly this endpoint and key
+# variable, and both are there.
+# ---------------------------------------------------------------------------
+require_paid_route() {
+  require_route "$COMPAT_TOOL_NAME" paid "$1" --base-url "$COMPAT_BASE_URL" --auth-env-var "$COMPAT_AUTH_ENV_VAR" || return 1
+  # Without both, the CLI would use its own sign-in or Anthropic's endpoint instead.
+  if [[ "$COMPAT_API_STYLE" != "anthropic" || -z "$COMPAT_BASE_URL" || -z "$COMPAT_AUTH_ENV_VAR" || -z "${!COMPAT_AUTH_ENV_VAR:-}" ]]; then
+    printf '{"error_type":"auth","tool":"%s","detail":"needs api_style anthropic, a base_url, and a key in the variable that auth_env_var names","fallback":"claude"}\n' "$COMPAT_TOOL_NAME"
+    return 1
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# require_own_endpoint — stops when the settings of the project could replace the endpoint or the key. The CLI
+# runs in the worktree and loads them, and their `env` wins over the environment that run_claude sets. Names the
+# file and the setting, never the value.
+# ---------------------------------------------------------------------------
+require_own_endpoint() {
+  local name file found
+  for name in settings.json settings.local.json; do
+    file="$XT_WORKTREE/.claude/$name"
+    if [[ ! -e "$file" && ! -L "$file" ]]; then continue; fi
+    found="$(jq -r '[(if has("apiKeyHelper") then "apiKeyHelper" else empty end), ((.env // {}) | keys[] | select(startswith("ANTHROPIC_")) | "env." + .)]
+      | join(", ")' "$file" 2>/dev/null)" && found="${found:+sets $found}" || found="cannot be read"
+    if [[ -z "$found" ]]; then continue; fi
+    jq -nc --arg tool "$COMPAT_TOOL_NAME" --arg found ".claude/$name $found" \
+      '{error_type:"project_settings_conflict", tool:$tool, detail:($found + "; the key of this tool could go to another address, so it does not write code in this project"), fallback:"claude"}'
+    return 1
   done
 }
 
@@ -122,7 +167,7 @@ cmd_health() {
       "$tool" "$model"
     return 0
   fi
-  version="$("$CLAUDE_CMD" --version 2>/dev/null | tr -d '\n' | xargs || printf 'unknown')"
+  version="$(env -i HOME="$HOME" PATH="$PATH" "$CLAUDE_CMD" --version 2>/dev/null | tr -d '\n' | xargs || printf 'unknown')"
 
   if [[ -z "$COMPAT_BASE_URL" ]]; then
     status="unavailable"; detail="base_url not configured (adapters.$tool.base_url)"
@@ -144,21 +189,23 @@ cmd_health() {
   fi
 }
 
-# Shared: assemble env + run claude headless. Args after the marker are extra claude flags.
+# Shared: assemble env + run claude headless. Arguments: working directory, timeout, stdout file, stderr
+# file, prompt file (absolute); the rest are extra claude flags.
 # Echoes nothing; writes to the provided stdout/stderr files; returns claude's exit code.
 run_claude() {
-  local timeout_secs="$1" stdout_file="$2" stderr_file="$3" prompt="$4"; shift 4
-  local token="${!COMPAT_AUTH_ENV_VAR:-}"
+  local workdir="$1" timeout_secs="$2" stdout_file="$3" stderr_file="$4" prompt_file="$5"; shift 5
   local exit_code=0
-  # Run inside the worktree so edits land there. Minimal, explicit environment.
-  ( cd "$XT_WORKTREE" && \
+  # Minimal, explicit environment. The key travels over file descriptor 3: as an argument of `env` or
+  # `timeout` every user of this machine could read it. The prompt is opened by the inner shell, because
+  # safe_invoke can start the command in the background, where bash replaces stdin.
+  ( cd "$workdir" && \
     safe_invoke "$timeout_secs" "$stdout_file" "$stderr_file" \
       env -i \
         HOME="$HOME" \
         PATH="$PATH" \
         ANTHROPIC_BASE_URL="$COMPAT_BASE_URL" \
-        ANTHROPIC_AUTH_TOKEN="$token" \
-      "$CLAUDE_CMD" -p "$prompt" --output-format json "$@" \
+      bash -c 'IFS= read -r ANTHROPIC_AUTH_TOKEN <&3 || true; exec 3<&-; export ANTHROPIC_AUTH_TOKEN; prompt="$1"; shift; exec "$@" <"$prompt"' _ \
+      "$prompt_file" "$CLAUDE_CMD" -p --output-format json "$@" 3< <(printf '%s' "${!COMPAT_AUTH_ENV_VAR}") \
   ) || exit_code=$?
   return "$exit_code"
 }
@@ -176,17 +223,19 @@ cmd_implement() {
   [[ -n "$XT_PROMPT_FILE" ]] || { printf 'Error: --prompt-file is required\n' >&2; return 1; }
   [[ -d "$XT_WORKTREE" ]]    || { printf 'Error: worktree does not exist: %s\n' "$XT_WORKTREE" >&2; return 1; }
   [[ -f "$XT_PROMPT_FILE" ]] || { printf 'Error: prompt file does not exist: %s\n' "$XT_PROMPT_FILE" >&2; return 1; }
+  require_paid_route implement || return 1
+  require_own_endpoint || return 1
 
   local tmp_dir; tmp_dir="$(create_secure_tmp)"
   local stdout_file="${tmp_dir}/stdout.json" stderr_file="${tmp_dir}/stderr.log"
-  local prompt_content; prompt_content="$(cat "$XT_PROMPT_FILE")"
+  cp "$XT_PROMPT_FILE" "$tmp_dir/prompt.md"
 
   local model_flags=()
   [[ -n "${XT_MODEL:-}" ]] && model_flags+=(--model "$XT_MODEL")
 
   local start_time; start_time="$(date +%s)"
   local exit_code=0
-  run_claude "$XT_TIMEOUT" "$stdout_file" "$stderr_file" "$prompt_content" \
+  run_claude "$XT_WORKTREE" "$XT_TIMEOUT" "$stdout_file" "$stderr_file" "$tmp_dir/prompt.md" \
     "$PERM_FLAG" "$PERM_MODE" "${model_flags[@]+"${model_flags[@]}"}" || exit_code=$?
   local duration=$(( $(date +%s) - start_time ))
 
@@ -243,17 +292,13 @@ cmd_review() {
   [[ -d "$XT_WORKTREE" ]]    || { printf 'Error: worktree does not exist: %s\n' "$XT_WORKTREE" >&2; return 1; }
   [[ -f "$XT_RUBRIC_FILE" ]] || { printf 'Error: rubric file does not exist: %s\n' "$XT_RUBRIC_FILE" >&2; return 1; }
   [[ -f "$XT_SPEC_FILE" ]]   || { printf 'Error: spec file does not exist: %s\n' "$XT_SPEC_FILE" >&2; return 1; }
+  require_paid_route review || return 1
 
   local tmp_dir; tmp_dir="$(create_secure_tmp)"
   local stdout_file="${tmp_dir}/stdout.json" stderr_file="${tmp_dir}/stderr.log"
 
-  local diff_content; diff_content="$(git -C "$XT_WORKTREE" diff HEAD 2>/dev/null || true)"
-  [[ -z "$diff_content" ]] && diff_content="$(git -C "$XT_WORKTREE" diff HEAD~1 HEAD 2>/dev/null || true)"
-  local rubric_content; rubric_content="$(cat "$XT_RUBRIC_FILE")"
-  local spec_content; spec_content="$(cat "$XT_SPEC_FILE")"
-
-  local review_prompt
-  review_prompt="You are a code reviewer. Review the following code changes against the rubric and specification. Do NOT edit any files."$'\n\n## Git Diff\n```diff\n'"${diff_content}"$'\n```\n\n## Review Rubric\n'"${rubric_content}"$'\n\n## Specification\n'"${spec_content}"$'\n\n## Instructions\nEvaluate each rubric criterion against the diff/spec. Output structured JSON with keys: "verdict" (PASS|FAIL), "issues" (array), "summary". FAIL if any BLOCKING issue is found.\n'
+  local scratch="${tmp_dir}/scratch"; mkdir -p "$scratch"
+  prepare_review "$tool" "$tmp_dir/prompt.md" "$@" || { rm -rf "$tmp_dir"; return 1; }
 
   local model_flags=()
   [[ -n "${XT_MODEL:-}" ]] && model_flags+=(--model "$XT_MODEL")
@@ -261,7 +306,7 @@ cmd_review() {
   local start_time; start_time="$(date +%s)"
   local exit_code=0
   # Review is read-only: plan permission mode, no autonomous edits.
-  run_claude "$XT_TIMEOUT" "$stdout_file" "$stderr_file" "$review_prompt" \
+  run_claude "$scratch" "$XT_TIMEOUT" "$stdout_file" "$stderr_file" "$tmp_dir/prompt.md" \
     "$PERM_FLAG" "plan" "${model_flags[@]+"${model_flags[@]}"}" || exit_code=$?
   local duration=$(( $(date +%s) - start_time ))
 
@@ -270,7 +315,7 @@ cmd_review() {
   [[ -f "$stdout_file" ]] && cp "$stdout_file" "$raw_log_file"
 
   if [[ "$exit_code" -ne 0 ]]; then
-    local error_json; error_json="$(emit_error "$tool" "review" "$model" "$XT_ATTEMPT" "$exit_code" "$stderr_file" "$duration" "$raw_log_file")"
+    local error_json; error_json="$(with_review_base "$(emit_error "$tool" "review" "$model" "$XT_ATTEMPT" "$exit_code" "$stderr_file" "$duration" "$raw_log_file")")"
     log_session "$error_json"; printf '%s\n' "$error_json"; rm -rf "$tmp_dir"; return 1
   fi
 
@@ -292,6 +337,7 @@ cmd_review() {
 
   local result_json; result_json="$(emit_json "$tool" "review" "$model" "$XT_ATTEMPT" "$exit_code" \
     "$branch" "$git_sha" "[]" '{"additions": 0, "deletions": 0}' "$duration" "$cost_json" "$review_text_file")"
+  result_json="$(with_review_base "$result_json")"
   log_session "$result_json"; printf '%s\n' "$result_json"; rm -rf "$tmp_dir"
 }
 
@@ -319,6 +365,8 @@ Generic Anthropic-compatible adapter (drives the claude CLI with a swapped endpo
   --api-style anthropic   Only "anthropic" is supported
   --worktree <path>       Git worktree (implement/review)
   --prompt-file <path>    Prompt (implement); --rubric-file/--spec-file (review)
+  --base <commit>         Where the change started (review); needed when the work is already committed
+  --paths <path>          Review only this file or directory; repeatable
   --model <id>            Provider model id (e.g. kimi-k3)
   --timeout <seconds>     Timeout (default 300); --attempt N; --context-dir <dir>
 USAGE
