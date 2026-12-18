@@ -6,6 +6,75 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-14
+
+### Added
+
+- Permissioned external model review: Codex App Server, plus an experimental Gemini provider (Antigravity CLI, `agy`). Both are off by default.
+- Risk-based reviewer selection (`tl-telar-review-select.js`) and a `telar-flow` skill describing who does what in a job.
+- Experimental short flow reminder loaded at session start. It now also says: around 150k tokens, start no new large job; write a handoff and continue in a new session.
+- **Shared configuration for optional external providers.** External providers are off until you turn them on. Claude is the base for the Claude Code and Codex review workflows, not a Pi route.
+  - `~/.telar/models.json` (yours): `enabled`, plan ids (`paidTiers`), quota reserve (`reservePercent`), program path (`program`) and the role list (`roles`).
+  - `.tl-telar/models.json` (per project, git must ignore it): `allow` (`read` for review, plan critique and plan files; `write` for code writing), `allowFreePlan`, and an optional `roles`. A project file that git tracks, does not ignore, or that is a link counts for nothing.
+  - Only the user file can turn a provider on, name a program or declare a plan as paid. Only the project file gives permission, and only for providers that you turned on. A file that cannot be read turns every external provider off.
+  - `node scripts/tl-telar-models.js check` prints what applies, why a provider is not ready, and which Claude model takes over.
+  - New providers need an adapter in `scripts/providers/` and a line in `resources/models/catalog.json`; role and selection code does not change.
+  - Gemini and Codex adapter plan IDs are read without sending content. An unrecognized plan is treated as free; `allowFreePlan` applies only to routes that permit free plans, not Pi.
+- **Shared runner** (`tl-telar-model-run.js`): sign-in, plan and quota checks, run records in `.tl-telar/runs/`, locks and clean-up in one place for review, ask and write. Claude-based workflows can return a Claude `fallback`; Pi cannot. There is no API-key fallback.
+- **Gemini research and plan critique** (`tl-telar-model-ask.js`): `--role researcher` sends only the question text and marks claims without a read source `unsourced` or `unverified`; `--role planCritic` reads a plan file inside the repository and needs the project's `read` permission and a paid Gemini plan.
+- **Sol writes code in a copy** (`tl-telar-model-write.js`): the model works in a copy outside your checkout; the result is a patch in `.tl-telar/runs/`. Your project changes only with `--apply <runId> --reviewed-by opus`, and `--revert <runId>` brings the old files back. `--resume` continues the thread. Off by default; it needs a separate `write` permission. Neither command touches the index, a commit or a branch.
+- **Run and quota summary** (`tl-telar-runs.js`): runs per model and role, error classes, returns to Claude, tokens, time, findings and the last quota per window. `note <runId> --proven N --trivial N --unproven N` records how findings turned out. It only sees external runs.
+- **Role flow** in the `telar-flow` skill: Researcher, Architect, Plan critic, Implementer, Tests, Reviewer by risk, Docs and git, each with a default model and a Claude fallback; one place for the context rules.
+- **Codex host (experimental).** The Codex plugin now carries the `telar-flow` skill (the generator packages `skills/<name>/SKILL.md` directories), the flow reminder and its hook. Host-tagged selection and runners avoid re-launching the host's own model CLI. On Codex, external Claude review through `claude -p` requires a confirmed claude.ai subscription and explicit confirmation that usage credits are off. Codex does not run plugin hooks until you trust them with `/hooks`.
+- **Pi host (experimental).** The active native Codex model on ChatGPT OAuth supervises. Light is the default and never starts Orchestrate. `/telar-review` and `/telar-review-plan` use eligible independent families, with no Claude or API-key fallback. Explicit `/telar-orchestrate` keeps the reviewed-plan, scoped-write, and evidence gates; `/telar-resume` checks the saved workflow and writer provenance before continuing.
+- **Task recipes and Pi roles.** The shared recipe catalog covers bug, hotfix, feature, planning, research, review, refactor, tests, docs, dependencies, migration, recovery, and release. The optional `.tl-telar/workflow-recipes.json` defines named variants with `extends`, `addBefore`, and `addAfter` using registered steps only. Pi work units record recipe and `easy`/`normal`/`hard` difficulty separately from risk. `.tl-telar/pi-roles.json` keeps exact `provider/model` choices for architect, developer, reviewer, and verifier.
+- **Orchestrate recovery repairs.** Pi revalidates and reviews fixes to completed units before final acceptance; an interrupted critical write asks again on resume; plan review reports `max_iterations_reached` only on the third failed round; `rpc-smoke` is steadier. `tl-telar-wu-scheduler.js` no longer skips indented `deps` silently; unreadable fields land in `plan_warnings`.
+- **Safer external tools** (`tl-telar-external-tools.sh` and adapters): review through Codex and Gemini goes through the shared runner; `dispatch --task review` takes `--base` and `--paths`; the verdict is built from verified findings; a budget reservation is made before a paid call; `health` shows `paid`, `reason`, `fix` and `plan`; `/tl-telar:external-tools-health` shows them.
+- **12 expert descriptions and model tiers.** `supabase-expert`, `flutter-expert`, `web-ui-ux-specialist`, `admin-panel-architect`, `web-screen-builder`, `mobile-screen-builder`, `mobile-e2e-testing-expert`, `web-frontend-expert`, `web-design-system-architect`, `mobile-ui-ux-specialist`, `mobile-unit-testing-expert` and `okf-knowledge-curator` now say when to pick them. Seven moved from `sonnet` to `opus` (supabase, flutter, web-ui-ux, web-screen-builder, mobile-screen-builder, web-frontend, mobile-ui-ux), so they cost more. The test experts and `okf-knowledge-curator` stay on Sonnet. `scripts/apply-agent-model-tiers.js` applies the tiers and changes nothing on a second run; `validate-agents.js` fails when one of the 12 has no description. `agents/_template.md` moved to `templates/agent.md`, so it is no longer listed as an agent.
+- **CI.** The unit tests run on Node 20 and 24, every `tests/**/*.sh` runs in its own job, the agent tiers are checked, and the access test fails if it skipped anything. `jq` and PyYAML are installed and checked first. The shell tests were only tried on macOS locally; Linux is checked by CI only.
+
+### Changed
+
+- Pi: native Gemini, Claude, virtual models and key-based routes are ineligible for Telar commands. Independent reviewers get the applicable risk-based rubrics; Sol and Astra count as the same family. A missing independent review is reported, not replaced with self-review.
+- `resources/templates/orchestration/external-tools.yaml` explains the two settings files at its top.
+- Risky work in the Claude-based review workflow: if no second family is available, a fresh Opus reviews with a `no_second_family` warning. This is not a Pi fallback.
+
+### Breaking changes
+
+For anyone who already has a `.tl-telar/external-tools.yaml` or an older `~/.telar/models.json`:
+
+- `adapters.<tool>.enabled: true` in the YAML opens nothing on its own, because the repository can provide that file. You also need the provider turned on in `~/.telar/models.json` and the project permission in `.tl-telar/models.json`. `enabled: false` always wins. The error message names the missing line.
+- The old `{"external_review": [...]}` setting has no effect. Write `{"allow":{"codex":["read"]}}` in the project file instead.
+- Tools paid by use stay closed: Gemini writing code and every `type: compat` tool need `"paidRouteOptIn": true` for that tool in `~/.telar/models.json`, the project permission `write`, and an explicit `--tool`. A `compat` tool also needs `baseUrl` and `authEnvVar` in the user file, equal to `base_url` and `auth_env_var` in the YAML. The project file cannot opt in. No API key reaches any other child process, `OPENAI_API_KEY` and `GEMINI_API_KEY` included, and nothing falls back to a paid API after a failure. Remove the `export OPENAI_API_KEY` steps from your setup; sign in with `codex login` or `agy` instead.
+- `dispatch --task implement --tool codex` is refused (`implement_not_supported`). Use `tl-telar-model-write.js` instead. Codex review now needs the ChatGPT sign-in (no API key).
+- `dispatch --task review` needs `--base <commit>` to cover committed work. Without it only uncommitted work is reviewed, and a clean tree is an `input_error`. The start commit is kept in `.tl-telar/context/wu-<id>-base.txt`.
+- A plain-text `PASS` no longer counts. A pass comes only from a review whose findings were parsed; a missing or failed review is "not done" and is never a pass.
+- Before a paid call the per-task cap is reserved in the budget ledger. Without a reservation there is no call. A limit that is not a number, or a ledger line that cannot be read, stops the call.
+- Kimi needs `"route": "subscription"` in the user file, because Telar cannot check how Kimi is paid.
+- The `.gitignore` line `.tl-telar/context/wu-*-base.txt` is new. `setup-orchestration` adds it. Run it again, or add the line yourself.
+- The shipped `catalog.json` changed: `review`, `third` and `paidPlans` became `roles`, `providers` and `families`. The family `astra` was added.
+
+### Limits
+
+- Sol can read files outside the project, and what it reads goes to OpenAI. Writing and review cannot stop that. Do not allow `write` on a machine where this is not acceptable.
+- Codex allow rules (`*.rules`) make writing refuse to start, and they let a review run commands outside the sandbox. Do not give Codex code from outsiders.
+- **Pi P0 / live limits.** ChatGPT OAuth does not prove the billing plan. For external Gemini, local enablement and project `read` permission are necessary but not sufficient: `agy` must also prove its active subscription route. The current adapter cannot, so no content is sent to it and required independent gates block without a positively verified route. Scripted stand-ins do not establish a successful live Pi Orchestrate run.
+- Not tried live: Sol writing with this code, `claude -p` started from Codex, a paid Gemini plan, and Gemini reading the web. Codex and Pi hosting is experimental.
+- Free Gemini plans get no plan files: the plan critic needs a paid plan, and `allowFreePlan` does not change that. Where the separate Claude Code or Codex review route supports it, sending code to a free plan requires the project to set `allowFreePlan`; the provider may read free-plan conversations. Pi never accepts that override.
+- Vertex: for Gemini writing, the CLI can take the Vertex region from a `.env` near the project. Use that only in a project whose `.env` you trust.
+- `reservePercent: 100` removes the reserve: Telar then starts work until the quota is used up, and on an account with credits a turn that starts just below the limit can run into them.
+- Not caught: a web address whose DNS name resolves to a private address, or that redirects to one.
+- Linux was not tried locally.
+
+### Fixed
+
+- Reviewer roster: a sensitive path (auth, session, token, payment, ...) with no resolvable domain now always gets a Security reviewer (new `general-security-adversarial-rubric.md`). The sensitive-path matcher also recognizes `_` separators, plurals and long forms (`auth_service`, `tokens`, `authentication`, `authorization`), and acronym-led names (`APIToken`, `JWTVerifier`).
+- `tl-telar-cc-features.sh`: an existing but unreadable or untrustworthy config (parse error, several YAML documents, a file where a directory is expected, a non-boolean `enabled`, a non-mapping feature node) never resolves to `active`; the reason is printed. A readable `on_unavailable: block` is still honored. A missing config keeps the documented defaults.
+- `tl-telar-workflow-state.js`: a tracked directory replaced by a same-named file is reported as a change instead of crashing with `ENOTDIR`.
+- Pi orchestration: a work unit whose `file_scope` holds a sensitive path (auth, session, sign-in, token, payment, ...) is now raised to `critical` with a visible notice, for new drafts and for resumed checkpoints, instead of failing the plan. Tiers are only raised, never lowered.
+- `tl-telar-wu-scheduler.js` parsing rules: fenced code blocks are skipped, only a `## ` heading outside a fence closes a work unit, list items must be indented under their field (an unindented first item is not read and warns), and `deps` accept only work-unit ids (`WU-...`).
+- `tl-telar-wu-scheduler.js`: reads the bold `- **file_scope:**` / `- **deps:**` fields of the `active-plan` template, inline `[a, b]` values, `*` bullets, quoted values and `./` prefixes. Unreadable or missing fields now surface in `plan_warnings` (explicit `file_scope: []` is accepted as deliberate) instead of silently becoming empty.
+
 ## [0.19.0] - 2026-12-04
 
 ### Added

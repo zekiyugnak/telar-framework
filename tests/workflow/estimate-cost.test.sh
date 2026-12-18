@@ -20,7 +20,16 @@ run() { # <args...>  -> sets OUT and RC
   RC=$?
   set -e
 }
-field() { echo "$OUT" | jq -r "$1"; }
+field() {
+  local value
+  value=$(jq -r "$1" <<< "$OUT")
+  # jq versions serialize a JSON number as either 7.5000 or 7.5. Preserve the type check.
+  if [[ "$1" == '.estimated_usd' ]] && jq -se 'length == 1 and (.[0].estimated_usd | type == "number")' <<< "$OUT" >/dev/null; then
+    LC_ALL=C printf '%.4f\n' "$value"
+  else
+    printf '%s\n' "$value"
+  fi
+}
 
 echo "estimate-cost.sh:"
 

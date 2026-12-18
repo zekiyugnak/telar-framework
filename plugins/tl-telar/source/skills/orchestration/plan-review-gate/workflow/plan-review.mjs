@@ -194,14 +194,15 @@ const all_advisories = dedupeAdvisories(verdicts.flatMap((v) => v.advisories || 
 
 log(`Plan review iteration ${iteration}: ${overall_verdict} (${blocking_reviewers.length} blocking reviewer(s), ${all_blockers.length} blocker(s))`)
 
-// max_iterations_reached mirrors the prose gate: escalation happens at the 3rd
-// FAIL. The workflow runs ONE pass and returns; the orchestrator/command owns
-// the revise-loop, iteration increment, and human escalation (SKILL Step 4b/4c).
+// max_iterations_reached mirrors the prose gate: true only when the 3rd iteration
+// FAILs (a PASS never escalates). The workflow runs ONE pass and returns; the
+// orchestrator/command owns the revise-loop, iteration increment, and human
+// escalation (SKILL Step 4b/4c).
 return {
   overall_verdict,
   iteration,
   blocking_reviewers,
   all_blockers,
   all_advisories,
-  max_iterations_reached: iteration >= 3,
+  max_iterations_reached: overall_verdict === 'FAIL' && iteration >= 3,
 }

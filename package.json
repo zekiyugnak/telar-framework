@@ -1,14 +1,30 @@
 {
   "name": "telar-pi",
-  "version": "0.19.0",
+  "version": "0.20.0",
   "private": true,
-  "description": "Native Codex and Gemini orchestration for Telar on Pi",
+  "description": "Telar on Pi: native Codex supervision, configurable workflows, and independent review gates",
   "license": "MIT",
-  "keywords": [
-    "pi-package"
-  ],
+  "keywords": ["pi-package"],
   "files": [
     "pi/*.ts",
+    "pi/external-runner.js",
+    "scripts/providers/*.js",
+    "scripts/tl-telar-flow-reminder.js",
+    "scripts/tl-telar-model-ask.js",
+    "scripts/tl-telar-model-review.js",
+    "scripts/tl-telar-model-run.js",
+    "scripts/tl-telar-model-write.js",
+    "scripts/tl-telar-models.js",
+    "scripts/tl-telar-workflow-recipes.js",
+    "scripts/tl-telar-review-package.js",
+    "scripts/tl-telar-review-select.js",
+    "scripts/tl-telar-runs.js",
+    "scripts/tl-telar-write-package.js",
+    "resources/flows.md",
+    "resources/workflow-recipes.json",
+    "resources/models/catalog.json",
+    "resources/schemas/*.json",
+    "skills/telar-flow/SKILL.md",
     "scripts/tl-telar-prime.sh",
     "scripts/tl-telar-orchestration-lock.sh",
     "scripts/tl-telar-wu-scheduler.js",
@@ -30,9 +46,7 @@
     "@earendil-works/pi-coding-agent": "*"
   },
   "pi": {
-    "extensions": [
-      "./pi/index.ts"
-    ],
+    "extensions": ["./pi/index.ts"],
     "skills": [],
     "prompts": [],
     "themes": []

@@ -125,7 +125,7 @@ Build the aggregated verdict object:
   "blocking_reviewers": [<reviewer names with FAIL verdict>],
   "all_blockers": [<concatenate every blocker from every FAIL reviewer>],
   "all_advisories": [<concatenate every advisory from all 3 reviewers, dedup by (rule, file, line)>],
-  "max_iterations_reached": <iteration >= 3>
+  "max_iterations_reached": <true only if overall_verdict is FAIL and iteration >= 3>
 }
 ```
 

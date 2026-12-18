@@ -1,6 +1,6 @@
 ---
 name: "flutter-expert"
-description: "Cross-platform development specialist focusing on Flutter/Dart patterns, state management, and native integration."
+description: "Flutter/Dart specialist for widgets, state management, platform channels and app structure. Building a whole screen from a spec goes to mobile-screen-builder; React Native goes to react-native-expert."
 source_type: "agent"
 source_file: "agents/flutter-expert.md"
 ---

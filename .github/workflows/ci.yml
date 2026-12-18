@@ -67,8 +67,12 @@ jobs:
           TELAR_PACKAGE_ROOT="$browser_dir/package" node tests/pi/rpc-smoke.js
 
   validate:
-    name: Validate agents, skills, blueprints
+    name: Validate and unit tests (Node ${{ matrix.node }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['20', '24']
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -76,7 +80,14 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: ${{ matrix.node }}
+
+      - name: Install test tools (jq, PyYAML) and fail if missing
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y jq python3-yaml
+          command -v jq
+          python3 -c 'import yaml; print("PyYAML", yaml.__version__)'
 
       - name: Validate agents
         run: node scripts/validate-agents.js
@@ -87,9 +98,54 @@ jobs:
       - name: Validate blueprints
         run: node scripts/validate-blueprints.js
 
+      - name: Check agent model tiers are applied
+        run: node scripts/apply-agent-model-tiers.js --check
+
       - name: Run unit test suites
         run: |
-          for t in $(find tests -name '*.test.js' | sort); do
+          # external-tools-access runs in its own step below (skip guard).
+          for t in $(find tests -name '*.test.js' -not -name 'external-tools-access.test.js' | sort); do
             echo "-- $t"
             node "$t"
           done
+
+      - name: Run the access test and fail if it skipped anything
+        run: |
+          out=$(node --test --test-reporter=tap tests/workflow/external-tools-access.test.js)
+          echo "$out" | tail -n 12
+          echo "$out" | grep -qE '^# skipped 0$' || { echo "::error::external-tools-access.test.js skipped tests; jq/PyYAML must be present"; exit 1; }
+
+  shell-tests:
+    name: Shell tests (all tests/**/*.sh)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install test tools (jq, PyYAML) and fail if missing
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y jq python3-yaml
+          command -v jq
+          python3 -c 'import yaml; print("PyYAML", yaml.__version__)'
+
+      - name: Run every shell test, report all failures
+        run: |
+          # No provider login or API key is needed: the tests use fakes only.
+          failed=0
+          count=0
+          for t in $(find tests -name '*.sh' | sort); do
+            count=$((count + 1))
+            echo "-- $t"
+            if ! bash "$t"; then
+              echo "::error::$t failed"
+              failed=$((failed + 1))
+            fi
+          done
+          echo "ran $count shell tests, $failed failed"
+          [ "$count" -gt 0 ] && [ "$failed" -eq 0 ]

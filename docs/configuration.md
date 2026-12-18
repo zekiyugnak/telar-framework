@@ -7,7 +7,7 @@ Telar Framework'ün orchestrasyon sistemini yöneten iki ayrı config dosyası v
 | `.tl-telar-thresholds.json` | Kalite kapıları, otonom davranış, paralellik | Otomatik (boot probe) veya `/tl-telar:setup-orchestration` |
 | `.tl-telar/external-tools.yaml` | Harici AI adapter (Codex/Gemini) ve çapraz-model review | `/tl-telar:setup-orchestration` |
 
-Her iki dosya da consumer projenizin kökünde (veya `.tl-telar/` altında) yer alır ve `.gitignore`'a eklenir — bu sayede commit geçmişini kirletmez.
+Her iki dosya da consumer projenizin kökünde (veya `.tl-telar/` altında) yer alır. `setup-orchestration` `.gitignore`'a çalışma dosyalarını, `.tl-telar/models.json` ve `.tl-telar/runs/` satırlarını ekler; `external-tools.yaml` satırını **eklemez**, gerekiyorsa kendiniz ekleyin. Model sağlayıcı ayarları (`~/.telar/models.json` ve `.tl-telar/models.json`) ayrıca aşağıda anlatılır.
 
 ---
 
@@ -287,13 +287,56 @@ Bu alanlar orchestratörün gate başarısız olduğunda PR oluşturma ve task c
 
 ---
 
+## Model providers: `~/.telar/models.json` and `.tl-telar/models.json`
+
+Claude, Telar'ın sabit tabanıdır ve ayarı yoktur. Codex, Gemini ve Kimi siz açana kadar kapalıdır; kodunuz da o proje için izin vermeden hiçbirine gitmez. Bunu iki dosya yapar. Telar hiçbir sağlayıcıya API anahtarı geçirmez: sağlayıcının kendi abonelik girişini kullanın (`codex login`, `agy`). Tek istisna, ücreti kullanıma göre ödenen ve sizin adıyla açıkça onayladığınız araçtır (aşağıya bakın).
+
+| Dosya | Kim yazar | Alanlar |
+|-------|-----------|---------|
+| `~/.telar/models.json` (kullanıcı) | siz | `providers.<ad>.enabled`, `paidTiers` (sabit abonelik olarak bildirdiğiniz plan kimlikleri), `reservePercent` (0-100, varsayılan 80), `program` (mutlak yol veya `~/...`, örneğin Antigravity CLI), `route` (yalnızca Kimi: `"subscription"`); `roles` |
+| `<proje>/.tl-telar/models.json` (proje) | siz | `allow` (`{"codex":["read","write"]}`), `allowFreePlan` (`["gemini"]`), isteğe bağlı `roles` |
+
+Kurallar:
+
+- Bir sağlayıcıyı açmak, programı belirtmek, planı ücretli ilan etmek ve rezervi ayarlamak yalnızca kullanıcı dosyasından olur. Yanlış dosyadaki alan yok sayılır ve bir uyarı yazılır.
+- İzni yalnızca proje dosyası verir ve yalnızca kullanıcı dosyasında açılmış sağlayıcılar için. İzin yoksa hiçbir şey gönderilmez.
+- Proje dosyası ancak git onu yok sayıyorsa, izlemiyorsa ve sembolik bağ değilse geçerlidir. Git worktree içinde ana checkout'tan okunur. Kullanıcı dosyası incelenen deponun içindeyse aynı kural ona da uygulanır.
+- Okunamayan dosya veya anlamsız değer, ilgili sağlayıcıyı (ya da bütün dış sağlayıcıları) kapatır. Tahmin yürütülmez.
+- `roles`, modelleri ilk tercihten sonuncuya sıralar ve `aile:efor` biçiminde yazılır (örn. `"sol:high"`). Listedeki bir Claude ailesi listeyi bitirir. Çağrıdaki seçim proje dosyasından, proje dosyası kullanıcı dosyasından, o da `resources/models/catalog.json` içindeki gemi varsayılanlarından önce gelir. Gemi varsayılanlarında bütün dış sağlayıcılar kapalıdır.
+- Hiç dosya yoksa her rol Claude ile çalışır ve hiçbir dış süreç başlamaz.
+
+Codex için en küçük örnek (yalnızca review):
+
+```json
+// ~/.telar/models.json
+{ "providers": { "codex": { "enabled": true } } }
+
+// <proje>/.tl-telar/models.json  (git bu dosyayı yok saymalı)
+{ "allow": { "codex": ["read"] } }
+```
+
+`"write"` ayrı bir izindir: Sol'un projenin bir kopyasında kod yazmasına izin verir (`tl-telar-model-write.js`). `read` hiçbir zaman yazma hakkı vermez.
+
+**Plan.** Adapter hesabın plan kimliğini içerik göndermeden okur. `paidTiers` içindeki (sizin veya gemiyle gelen) kimlik sabit abonelik sayılır. Ücretsiz kimlik (`free`, `free-tier`) listeye yazsanız bile ücretli sayılmaz. Tanınmayan veya boş kimlik ücretsiz sayılır. Kullanıma göre faturalanan plan her zaman reddedilir. Ücretsiz planla yalnızca proje `allowFreePlan: ["gemini"]` koyduysa ve iş bir kod review'uysa gönderim yapılır; sağlayıcı ücretsiz planın konuşmalarını okuyabilir. Plan eleştirmeni ücretli plan ister ve `allowFreePlan`'a bakmaz.
+
+**Kota ve `reservePercent`.** Riskli olmayan iş, hesabın herhangi bir penceresi kotanın `reservePercent` değerine (varsayılan 80) ulaşınca durur; geri kalanı riskli işe ayrılır. Riskli iş bu kısmı kullanabilir. Kredisi olan veya bunu bildirmeyen hesapta rezerv riskli işe de kapanır, çünkü bir tur kalandan fazlasını kullanabilir. `reservePercent` değerini `100` yapmayın; yaparsanız sonucunu kabul etmiş olursunuz: rezerv yok olur, Telar kota bitene kadar iş başlatır ve sınırın hemen altında başlayan uzun bir tur sınırı aşabilir; kredisi olan hesapta kredilere geçer. Telar kotayı tur öncesinde ve sırasında denetler, ama kullanım ancak sağlayıcı bildirirse bilinir.
+
+**Denetleme.** `node scripts/tl-telar-models.js check` her sağlayıcı için hazır olup olmadığını ve nedenini, planı ve kotayı; her rol için hangi modelin denendiğini ve hangi Claude modelinin devralacağını yazar. Açık olan her sağlayıcıyı girişini ve planını okumak için başlatır; proje içeriği göndermez.
+
+**Bilmeniz gereken sınırlar.**
+
+- Sol proje dışındaki dosyaları okuyabilir ve okuduğu OpenAI'a gider. Sandbox kopya dışına yazmayı engeller, okumayı değil.
+- Codex, kendi izin kurallarına (`*.rules`) uyan komutları sandbox dışında çalıştırır. Böyle bir kural varken yazma başlamaz, review ise sandbox dışında komut çalıştırabilir. Codex'e dışarıdan gelen kodu vermeyin.
+- Canlı denenmedi: Sol'un bu kodla yazması, Codex veya Pi'den başlatılan `claude -p`, ücretli Gemini planı ve Gemini'nin web okuması (`agy`'nin kendi araması için gönderdiği izin türü kanıtsız). Linux yerelde denenmedi.
+- Ücretsiz Gemini planı plan dosyası almaz. Review komutu kodu ücretsiz plana yalnızca proje `allowFreePlan` koyduysa gönderir.
+
 ## `.tl-telar/external-tools.yaml`
 
-Harici AI adapter'larını (Codex, Gemini) ve çapraz-model review özelliğini yapılandırır. Bu özellik **Phase β** durumundadır — default olarak `enabled: false`'dur.
+Harici AI adapter'larını (Codex, Gemini, Kimi, Claude, `compat`) ve çapraz-model review özelliğini yapılandırır. Bu özellik **isteğe bağlıdır** (Orchestrate katmanı) — default olarak `enabled: false`'dur.
 
 ### Dosya konumu
 
-`.tl-telar/external-tools.yaml` — `.gitignore`'da. Yalnızca `/tl-telar:setup-orchestration` ile oluşturulur.
+`.tl-telar/external-tools.yaml` — `/tl-telar:setup-orchestration` ile şablondan oluşturulur. `orchestration-setup.sh` bu dosyayı `.gitignore`'a **eklemez** (eklediği satırlar `.tl-telar/models.json`, `.tl-telar/runs/`, `.tl-telar/temp/` ve çalışma dosyalarıdır). Yani YAML varsayılan olarak git'te görünebilir. Depo bu dosyayı getirebildiği için `enabled: true` tek başına hiçbir şeyi açmaz (aşağıya bakın). Ücretli bir araç ve `claude` adapter'ı için dosyanın git tarafından yok sayılması gerekir: bütçeyi ve fiyatları o tutar. Satırı kendiniz ekleyin.
 
 ### Adapters
 
@@ -302,34 +345,30 @@ adapters:
   codex:
     enabled: false
     model: ""
-    reasoning_effort: ""
+    reasoning_effort: "xhigh"
     timeout_seconds: 300
-    auth_env_var: "OPENAI_API_KEY"
-    sandbox: "none"
   gemini:
     enabled: false
-    model: "pro"
+    model: ""
     timeout_seconds: 300
-    auth_env_var: "GEMINI_API_KEY"
-    sandbox: "none"
 ```
 
 | Alan | Tip | Açıklama |
 |------|-----|---------|
-| `enabled` | boolean | `true` yapıldığında adapter aktifleşir. Öncesinde CLI kurulu ve `auth_env_var` set edilmiş olmalıdır. |
-| `model` | string | Boş bırakılırsa adapter'ın kendi default modeli kullanılır (Codex: `~/.codex/config.toml`). Örn. `"gpt-5.3-codex"` |
-| `reasoning_effort` | string (codex only) | `minimal \| low \| medium \| high`. Boş = codex config default. |
-| `timeout_seconds` | number | Adapter invocation timeout. |
-| `auth_env_var` | string | Dispatcher'ın auth için okuduğu env var adı. |
-| `sandbox` | string | `"none"` — sandbox izolasyonu yok. |
+| `enabled` | boolean | Gerekli ama yetmez: kullanıcı dosyasında sağlayıcı açık ve proje dosyasında izin olmalı. `false` her zaman kapatır. |
+| `model` | string | Boş = rolün modeli. `"gpt-5.6-sol"` gibi sürümlü ad yalnızca aileyi (`sol`) söyler; hesabın sunduğu en yeni sürüm kullanılır. |
+| `reasoning_effort` | string | Modelin sahip olduğu bir efor olmalı; olmayanı `health` bildirir. Boş = rolün eforu. |
+| `timeout_seconds` | number | Adapter zaman aşımı (en çok 540). |
 
-**Aktivasyon adımları (Codex):**
+**Aktivasyon adımları (Codex review):**
 ```bash
-npm install -g codex          # CLI kurulumu
-export OPENAI_API_KEY="sk-..."
-# .tl-telar/external-tools.yaml içinde:
-# adapters.codex.enabled: true
+codex login                   # ChatGPT aboneliği; API anahtarı gerekmez ve geçirilmez
+# ~/.telar/models.json:            {"providers":{"codex":{"enabled":true}}}
+# <proje>/.tl-telar/models.json:   {"allow":{"codex":["read"]}}
+# .tl-telar/external-tools.yaml:   adapters.codex.enabled: true
 ```
+
+`/tl-telar:external-tools-health` eksik satırı gösterir. Ücretli yollar (Gemini ile kod yazdırma, `type: compat`) kapalıdır: kullanıcı dosyasında araç başına `"paidRouteOptIn": true`, proje izni `write` ve açık `--tool` ister. Hiçbir alt sürece API anahtarı gitmez; yalnızca açıkça izin verilen tek aracın anahtarı o araca gider. Hiçbir hata yolunda ücretli API'ye otomatik düşülmez. `dispatch --task review` committe kalmış işi görmek için `--base <commit>` ister.
 
 > **Codex plugin ile Codex adapter farklıdır.** `codex plugin marketplace add zekiyugnak/telar-framework --ref develop` ve `codex plugin add tl-telar@telar` Telar'ı Codex içinde kullanılabilir yapar. Buradaki `adapters.codex.enabled: true` ise Telar'ın orchestrated mode sırasında bazı işleri harici Codex CLI'a delege etmesi içindir ve default olarak kapalıdır.
 
@@ -530,9 +569,12 @@ Framework otomatik algılanır, coverage komutu ayarlanır, tüm script stub'lar
 ### 5. Harici AI review'u aktifleştirmek
 
 ```bash
-npm install -g codex
-export OPENAI_API_KEY="sk-..."
+npm install -g @openai/codex
+codex login                     # ChatGPT subscription; no API key is used or passed on
 ```
+
+`~/.telar/models.json`: `{"providers":{"codex":{"enabled":true}}}`
+`<proje>/.tl-telar/models.json`: `{"allow":{"codex":["read"]}}`
 
 `.tl-telar/external-tools.yaml`:
 ```yaml

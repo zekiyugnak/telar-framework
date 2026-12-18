@@ -1,6 +1,18 @@
 {
-  "description": "Check final declared Telar verification before the host ends a completion turn.",
+  "description": "Load the short Telar flow reminder at session start; check final declared Telar verification before the host ends a completion turn.",
   "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/tl-telar-flow-reminder.js\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "hooks": [

@@ -1,6 +1,7 @@
 ---
 id: web-screen-builder
-model: sonnet
+model: opus
+description: Builds complete web routes and pages from a spec (TanStack Router, Astro or Next) - routing, data wiring, state coverage, browser check. Use to implement a whole web screen; mobile screens go to mobile-screen-builder.
 category: agent
 tags: [screen-builder, web, tanstack-router, astro, nextjs, data-loading, states, verification, requirements, figma]
 capabilities:

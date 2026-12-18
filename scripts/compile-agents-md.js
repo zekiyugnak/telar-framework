@@ -95,7 +95,9 @@ for (const file of agentFiles) {
     file,
     id: frontmatter.id || file.replace('.md', ''),
     title: getFirstHeading(content) || frontmatter.id,
-    description: getFirstParagraph(content),
+    // Frontmatter description wins; agents without one keep the first paragraph.
+    description: (typeof frontmatter.description === 'string' && frontmatter.description.trim()) ||
+      getFirstParagraph(content),
     tags: frontmatter.tags || [],
     capabilities: frontmatter.capabilities || [],
     useWhen: frontmatter.useWhen || [],
@@ -163,5 +165,10 @@ for (const agent of agents) {
   output += '---\n\n';
 }
 
-fs.writeFileSync(OUTPUT_FILE, output);
-console.log(`\x1b[32mCompiled ${agents.length} agents into AGENTS.md\x1b[0m`);
+if (process.argv.includes('--stdout')) {
+  // Dry run: print the document, write nothing.
+  process.stdout.write(output);
+} else {
+  fs.writeFileSync(OUTPUT_FILE, output);
+  console.log(`\x1b[32mCompiled ${agents.length} agents into AGENTS.md\x1b[0m`);
+}

@@ -1,6 +1,6 @@
 ---
 name: "okf-knowledge-curator"
-description: "Builds and keeps healthy the project's machine-readable domain-knowledge bundle under `docs/knowledge/` (Open Knowledge Format v0.1: plain markdown + YAML frontmatter, required `type`). Does not write product code. Where"
+description: "Bulk-produces OKF concepts in docs/knowledge/, runs drift checks and wires cross-links. Single-concept updates stay with the source-owning agent; no-op without a bundle; agent-memory KB is knowledge-curator."
 source_type: "agent"
 source_file: "agents/okf-knowledge-curator.md"
 ---

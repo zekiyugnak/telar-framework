@@ -1,0 +1,40 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["findings"],
+  "properties": {
+    "findings": {
+      "type": "array",
+      "description": "Real bugs introduced by the change, most important first. Empty if there are none.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["file", "line", "quote", "problem", "trigger_scenario", "severity", "confidence"],
+        "properties": {
+          "file": {
+            "type": "string",
+            "description": "Path of the post-change file relative to files/, e.g. scripts/example.js"
+          },
+          "line": {
+            "type": "integer",
+            "description": "1-based line number in the post-change file, not in change.patch."
+          },
+          "quote": {
+            "type": "string",
+            "description": "Short snippet copied exactly from that line of the post-change file."
+          },
+          "problem": {
+            "type": "string",
+            "description": "What is wrong and why, in one to three sentences."
+          },
+          "trigger_scenario": {
+            "type": "string",
+            "description": "Concrete input or state, the actual result, and the expected result."
+          },
+          "severity": { "type": "string", "enum": ["critical", "high", "medium", "low"] },
+          "confidence": { "type": "string", "enum": ["high", "medium", "low"] }
+        }
+      }
+    }
+  }
+}

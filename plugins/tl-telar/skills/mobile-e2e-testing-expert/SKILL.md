@@ -1,6 +1,6 @@
 ---
 name: "mobile-e2e-testing-expert"
-description: "Expert in end-to-end testing for React Native and Flutter mobile applications."
+description: "Writes and fixes end-to-end tests for React Native and Flutter apps (Detox, Maestro, integration_test). Use for device-level user journeys; browser tests go to web-e2e-testing-expert, unit tests to mobile-unit-testing-expert."
 source_type: "agent"
 source_file: "agents/mobile-e2e-testing-expert.md"
 ---

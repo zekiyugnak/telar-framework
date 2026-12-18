@@ -1,6 +1,18 @@
 # Mobile-application-plugin external AI delegation config.
 # Copied to consumer project's .tl-telar/external-tools.yaml by /tl-telar:setup-orchestration.
-# Adapters disabled by default — user opts in by setting enabled: true and ensuring auth env vars are set.
+# Adapters disabled by default. `enabled: true` here is needed but never enough, because this file can come
+# from the repository. The owner also needs:
+#   ~/.telar/models.json             {"providers":{"codex":{"enabled":true}}}      turns a tool on for this user
+#   <project>/.tl-telar/models.json  {"allow":{"codex":["read"]}}                  lets this project's code go to it
+#                                    (git must ignore this file; "read" = review, "write" = write code)
+# Subscriptions only: no API key is handed to any tool. The exception is a tool that is paid by use (Gemini
+# writing code, every `type: compat` adapter). It stays closed until the owner opts in for that one tool:
+#   ~/.telar/models.json             {"providers":{"<tool>":{"enabled":true,"paidRouteOptIn":true}}}
+#                                    and for a `type: compat` adapter also "baseUrl" and "authEnvVar", exactly equal to
+#                                    base_url and auth_env_var below
+# Git must ignore this YAML for such a tool, because it holds the budget and the prices. `--tool auto` never picks one,
+# no failure falls back to one, and health marks it with "paid": true.
+# /tl-telar:external-tools-health shows what is missing.
 
 runtime:
   # Which agentic HOST is driving this Telar run — i.e. who plays the NATIVE
@@ -26,39 +38,41 @@ runtime:
 
 adapters:
   codex:
-    enabled: false                  # set true after installing codex CLI + setting OPENAI_API_KEY (or ChatGPT login)
-    model: ""                       # BLANK = your ~/.codex/config.toml default. Set "gpt-5.6-sol" for the flagship — NOTE:
-                                    #   gpt-5.6-sol REQUIRES codex-cli >= 0.144 (older CLIs 400 "requires a newer version"; run `codex update`).
-    reasoning_effort: "xhigh"       # gpt-5.6-sol ladder: low < medium < high < xhigh < max < ultra (from codex models.json).
-                                    #   ⚠️ Sol's DEFAULT is "low" — leaving this BLANK runs the flagship at LOW effort. Set it explicitly.
-                                    #   "xhigh" = extra-high depth (a strong premium default). "max" = maximum single-agent depth.
-                                    #   "ultra" = max + AUTO multi-agent delegation (fastest token burn; codex warns) — use only if you want that.
-    timeout_seconds: 300
-    auth_env_var: "OPENAI_API_KEY"
-    sandbox: "none"
-    pricing:                        # USD per 1M tokens. Used for the budget ledger; MODEL-AGNOSTIC (applies to whatever
-      input_per_1m: 5.00            # model this adapter runs. Defaults to gpt-5.6-sol rates (~$5/$30); adjust to your model
-      output_per_1m: 30.00          # (e.g. gpt-5.6-codex ~$1.50/$6.00). Omitting pricing => fail-closed (conservative cap recorded).
+    # REVIEW ONLY, through Telar's shared runner: Codex App Server with the ChatGPT sign-in (`codex login`).
+    # Codex does not write code here; `dispatch --task implement --tool codex` answers with an error.
+    enabled: false                  # set true after `codex login` and the two settings at the top of this file
+    model: ""                       # BLANK = the family of the owner's reviewer role. A versioned name such as "gpt-5.6-sol"
+                                    #   only names the family (sol); the newest version that the account offers is used.
+    reasoning_effort: "xhigh"       # low < medium < high < xhigh < max. The model must have it; health reports one that it does not
+                                    #   have. BLANK = the role's effort.
+    timeout_seconds: 300            # at most 540
+                                    # No pricing: a subscription run is recorded with $0; the quota reserve limits it.
   gemini:
-    enabled: false                  # set true after installing gemini CLI + setting GEMINI_API_KEY
-    model: "pro"
-    timeout_seconds: 300
-    auth_env_var: "GEMINI_API_KEY"
-    sandbox: "none"
-    pricing:                        # USD per 1M tokens. See codex note above.
+    # TWO separate ways:
+    #   review     Telar's shared runner: the Antigravity CLI (~/.local/bin/agy) with the Google account, no API key
+    #   implement  the Gemini CLI with GEMINI_API_KEY, PAID BY USE: needs "paidRouteOptIn" (see the top of this file),
+    #              the project permission "write" and an explicit `--tool gemini`. It runs in the worktree with --yolo,
+    #              which is no fence: with an absolute path it can still write elsewhere
+    enabled: false
+    model: ""                       # for the review, as for codex
+    timeout_seconds: 300            # for the review at least 180, at most 540
+    pricing:                        # USD per 1M tokens, for `implement` only. Feeds the budget ledger and its caps.
       input_per_1m: 1.25
       output_per_1m: 5.00
   kimi:
     # Kimi K3 (Moonshot) — TWO ways to wire it (verified live 2026-07-18):
     #
-    # (1) NATIVE Kimi Code CLI (this default — codex-style) → runs adapters/kimi.sh, which
-    #     drives the `kimi` CLI (github.com/MoonshotAI/kimi-code) exactly like codex.sh drives
-    #     `codex exec`. Auth is the CLI's own — `kimi login` (Kimi-for-Coding subscription),
-    #     NO API-key env var, just like codex's ChatGPT login. Agentic (read/write/edit/bash).
+    # (1) NATIVE Kimi Code CLI (this default) → runs adapters/kimi.sh, which
+    #     drives the `kimi` CLI (github.com/MoonshotAI/kimi-code).
+    #     Auth is the CLI's own — `kimi login` (Kimi-for-Coding subscription),
+    #     NO API-key env var. Agentic (read/write/edit/bash).
     #     Install: `npm i -g @moonshot-ai/kimi-code` (or code.kimi.com/install.sh) then `kimi login`.
-    #     Kimi-for-Coding is a FLAT SUBSCRIPTION → pricing 0 (declared $0, not the unknown trap).
+    #     Telar cannot check how this login is paid, so the owner declares it in ~/.telar/models.json:
+    #     {"providers":{"kimi":{"enabled":true,"route":"subscription"}}}. Runs are recorded with $0.
     #
-    # (2) GENERIC compat adapter (alternative, for an API key instead of a CLI login) → set
+    # (2) GENERIC compat adapter (alternative, for an API key instead of a CLI login). PAID BY USE:
+    #     needs "paidRouteOptIn" with the same endpoint and key variable (see the top of this file), and
+    #     git must ignore this YAML. Set
     #     `type: compat` + base_url + auth_env_var to drive `claude` against a Kimi
     #     Anthropic-compatible endpoint. Match the pair to your key (mismatch = 401):
     #       Kimi-for-Coding key   → base_url https://api.kimi.com/coding/     + model "k3"
@@ -67,24 +81,21 @@ adapters:
     #     to the platform per-token rates if metered.
     enabled: false                  # (1) set true after: `kimi` CLI installed + `kimi login`
     model: "kimi-code/k3"           # native CLI alias for K3 (compat mode would use "k3" / "kimi-k3")
-    timeout_seconds: 600
-    pricing:                        # Kimi-for-Coding flat subscription → $0 marginal (declared)
-      input_per_1m: 0.00
-      output_per_1m: 0.00
+    timeout_seconds: 600            # (2) also needs pricing: { input_per_1m, output_per_1m }
   claude:
     # EXTERNAL Claude adapter — used ONLY when the active host is NOT claude
     # (e.g. host=codex) and Claude is needed as a cross-model reviewer/implementer.
     # Drives the local `claude` CLI headlessly (sibling of compat.sh) and returns a
     # structured verdict. When host==claude this adapter is NEVER invoked — Claude
     # runs natively in-harness. Adapter file: adapters/claude.sh.
+    # Subscription only: it stops unless `claude auth status` shows a claude.ai subscription, and it gets
+    # no ANTHROPIC_* variable. Claude has no entry in models.json, so this switch counts only while git
+    # ignores this YAML.
     enabled: false                  # set true on a Codex host that wants Claude cross-model review
     model: "opus"                   # claude tier for external review (opus = best-calibrated reviewer)
     reasoning_effort: "high"        # review depth; gate/critical retries may bump to "max"
     timeout_seconds: 300
     cli_cmd: "claude"               # override if `claude` is an alias not on PATH (or set COMPAT_CLI_CMD)
-    pricing:                        # USD per 1M tokens (Opus 4.8 list). Feeds the budget ledger.
-      input_per_1m: 5.00
-      output_per_1m: 25.00
 
 routing:
   # ---- Role → model mapping: the single source of truth for who plays which role ----
@@ -137,7 +148,7 @@ routing:
   models_registry:
     # Each entry: `host` = the model's HOME agentic host. native = (host == active resolved host):
     #   native + claude -> orchestrator spawns a Task at `tier`+effort (in-harness)
-    #   native + codex  -> Codex runs `model` in-harness (NO `codex exec` nesting — the anti-nest rule)
+    #   native + codex  -> Codex runs `model` in-harness (never a second Codex inside Codex — the anti-nest rule)
     #   NOT native       -> dispatched via adapter `tool` with the model id + effort (claude.sh/codex.sh/…)
     # `exec` is a LEGACY hint still read by the pre-profiles resolve path; the host-aware path
     # derives native-vs-adapter purely from `host`, so onboarding a model = ONE line here.
@@ -152,13 +163,17 @@ routing:
 
   # ---- Auto-routing / fallback (used by --tool auto and by fallback_by_health) ----
   default_implementer: "cheapest-available"  # or "round-robin" or "claude" or specific tool name
-  escalation_order: ["codex", "gemini", "claude"]  # order --tool auto tries adapters; "claude" = built-in fallback
+  escalation_order: ["codex", "gemini", "claude"]  # order --tool auto tries adapters; "claude" = built-in fallback.
+                                             # A tool that is paid by use is skipped, even after its opt-in.
   fallback_by_health: true                   # a role's model whose adapter is unhealthy falls to its escalation
   health_recheck_every_n_tasks: 10           # re-run health check periodically
 
-budget:
-  per_task_usd: 1.00                # conservative default (mobile feature WUs are smaller)
-  per_session_usd: 10.00            # conservative session cap
+budget:                             # only for tools that are paid by use; a subscription run counts as $0
+                                    # Plain numbers only: "10,00" or "$10" stops every paid call, and so does a broken ledger line.
+  per_task_usd: 1.00                # conservative default (mobile feature WUs are smaller). Reserved in the ledger before a paid
+                                    #   call starts and then corrected; it stays for a run that was killed or reports no tokens
+  per_session_usd: 10.00            # conservative session cap (last hour). A paid call starts only when per_task_usd still
+                                    #   fits into it, so it must not be smaller than per_task_usd
   ledger_file: ".tl-telar/context/external-tools-budget.jsonl"
   circuit_breaker_message: "Per-task budget exceeded — switching to Claude (free in this context)."
 

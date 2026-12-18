@@ -1,6 +1,7 @@
 ---
 id: web-frontend-expert
-model: sonnet
+model: opus
+description: Framework-agnostic React + TypeScript specialist for web SPAs - component architecture, state boundaries, hooks, forms, data fetching. Use when no framework-specific agent fits; Next.js, Astro and admin panels have their own.
 category: agent
 tags: [react, typescript, frontend, spa, vite, state, rendering, web]
 capabilities:

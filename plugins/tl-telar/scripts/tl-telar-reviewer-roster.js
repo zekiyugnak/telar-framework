@@ -58,14 +58,61 @@ const CODE_RE = /\.(ts|tsx|js|jsx|dart|rs|sql|astro|vue|svelte|mjs|cjs)$/i;
 // the floor is never droppable by risk_tier (a "trivial"-tagged auth change still
 // gets Security). Matched on word boundaries against a camelCase-split form of the
 // path (so `PaymentForm`, `useSession`, `AuthProvider` all trip it) while avoiding
-// over-matching (`author` does NOT match `auth`; `oracle` does NOT match `acl`).
+// over-matching (`author` does NOT match `auth`; `oracle` does NOT match `acl`;
+// `tokenizer`/`authority` are different words). Plurals and long forms are listed
+// explicitly (tokens, sessions, authentication, authorization, ...).
 const SENSITIVE_RE =
-  /\b(auth|oauth|authz|authn|session|login|signup|signin|token|jwt|password|passwd|secret|credential|crypto|encrypt|cipher|payment|billing|invoice|charge|migrations?|rls|acl|access[ _-]?control)\b|\.sql$/i;
+  /\b(auth\d*|oauth\d*|authz|authn|authenticat\w*|authoriz\w*|sessions?|log[ _-]?ins?|sign[ _-]?(?:in|up|on)s?|tokens?|jwts?|passwords?|passwd|secrets?|credentials?|crypto\w*|encrypt\w*|cipher\w*|payments?|billing|invoices?|charges?|migrations?|rls|acl|access[ _-]?control)\b|\.sql$/i;
 
-// Split camelCase / PascalCase so `PaymentForm` → `Payment Form`, exposing word
-// boundaries the sensitive matcher can anchor on.
+// Split camelCase / PascalCase so `PaymentForm` → `Payment Form` and acronym-led
+// names `APIToken` → `API Token`, `JWTVerifier` → `JWT Verifier` (a plural acronym such
+// as `JWTs` stays whole); underscores become separators too (`auth_service` →
+// `auth service`) because `_` is a regex word character and would otherwise hide the
+// word boundary.
 function camelSplit(s) {
-  return String(s).replace(/([a-z0-9])([A-Z])/g, '$1 $2');
+  return String(s)
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z]{2,})/g, '$1 $2')
+    .replace(/_/g, ' ');
+}
+
+// Two NARROW exceptions to the matcher; everything else stays sensitive.
+//
+// 1. Pathless route-layout names: ONLY a DIRECTORY that is exactly `_authenticated`,
+//    `_unauthenticated` or `_auth`, and only below a routes/, pages/ or app/ directory
+//    (the layout FILES `_authenticated.tsx` / `_auth.tsx` hold the session check and stay
+//    sensitive). Anything else in the path still counts, so
+//    `routes/_authenticated/payments.tsx` and `routes/_auth/login.tsx` stay sensitive, and
+//    `lib/_session/x.ts` / `routes/_session/x.ts` are sensitive.
+const LAYOUT_NAMES = new Set(['_authenticated', '_unauthenticated', '_auth']);
+const ROUTE_DIRS = new Set(['routes', 'pages', 'app']);
+// 2. Visual design tokens: ONLY the PLURAL: a segment named `tokens`, or `<design|color|
+//    colour|theme|style|spacing|typography>[-_]tokens` (design-tokens, design_tokens, designTokens), and
+//    for plain `tokens` only in a design context (a design/theme/color/style(s) directory,
+//    or a stylesheet such as tokens.css / tokens/colors.scss). `api-tokens`, `access_tokens`,
+//    `refresh-tokens`, `src/tokens.ts` and `lib/auth/tokens.ts` stay sensitive.
+const DESIGN_TOKEN_NAME_RE = /^(?:design|colou?r|theme|style|spacing|typography)[-_]?tokens$/i;
+const DESIGN_DIR_RE = /^(?:design|themes?|colou?rs?|styles?)$/i;
+const STYLE_EXT_RE = /\.(css|scss|sass|less|styl)$/i;
+
+function isSensitivePath(p) {
+  const raw = String(p);
+  if (/\.sql$/i.test(raw)) return true; // checked on the raw path, before any exception
+  const segs = raw.split('/');
+  const styleFile = STYLE_EXT_RE.test(raw);
+  const kept = segs.filter((s, i) => {
+    const last = i === segs.length - 1;
+    const base = last ? s.replace(/\.[^.]+$/, '') : s;
+    const above = segs.slice(0, i);
+    // Layout exception: DIRECTORIES only. `_authenticated.tsx` / `_auth.tsx` are the files
+    // where the session check is written, so they stay sensitive.
+    if (!last && LAYOUT_NAMES.has(base.toLowerCase()) && above.some((a) => ROUTE_DIRS.has(a.toLowerCase()))) return false;
+    // Design exception: PLURAL `tokens` only; a singular `token` is a credential.
+    if (DESIGN_TOKEN_NAME_RE.test(base)) return false;
+    if (/^tokens$/i.test(base) && (styleFile || above.some((a) => DESIGN_DIR_RE.test(a)))) return false;
+    return true;
+  });
+  return SENSITIVE_RE.test(camelSplit(kept.join('/')));
 }
 
 // domain -> { security rubric, a11y rubric (UI only), perf rubric (UI only) }
@@ -122,7 +169,7 @@ function classify(paths, defaultDomain) {
     const isUI = UI_RE.test(p);
     if (isUI) hasUI = true;
     if (CODE_RE.test(p)) hasCode = true;
-    if (SENSITIVE_RE.test(camelSplit(p))) hasSensitive = true;
+    if (isSensitivePath(p)) hasSensitive = true;
 
     // A UI file with no strong domain marker inherits the default domain.
     if (!primary && isUI) primary = defaultDomain || null;
@@ -176,6 +223,20 @@ function securityReviewersFor(domains, reviewerModel) {
   return out;
 }
 
+// Security FLOOR fallback: a sensitive path with no resolvable domain (no path marker,
+// no default domain) yields no domain Security reviewer above. The floor must still
+// hold, so fall back to the domain-agnostic rubric. No-op once a Security reviewer exists.
+function ensureSecurityFloor(reviewers, hasSensitive, reviewerModel) {
+  if (!hasSensitive || reviewers.some((r) => r.role === 'Security')) return;
+  reviewers.push({
+    role: 'Security',
+    reviewer_key: 'general-security',
+    rubric: `${RUBRIC_DIR}/general-security-adversarial-rubric.md`,
+    model: reviewerModel,
+    reason: 'sensitive-path-floor:no-domain',
+  });
+}
+
 function resolveRoster(paths, defaultDomain, opts = {}) {
   const riskTier = normalizeTier(opts.riskTier);
   const reviewerModel = opts.reviewerModel || DEFAULT_REVIEWER_MODEL;
@@ -194,6 +255,7 @@ function resolveRoster(paths, defaultDomain, opts = {}) {
   // --- trivial: Code + the security floor only ------------------------------
   if (riskTier === 'trivial') {
     if (hasSensitive) reviewers.push(...securityReviewersFor(domains, reviewerModel));
+    ensureSecurityFloor(reviewers, hasSensitive, reviewerModel);
     return { risk_tier: riskTier, domains, reviewers };
   }
 
@@ -215,6 +277,7 @@ function resolveRoster(paths, defaultDomain, opts = {}) {
     ? domains
     : domains.filter((d) => hasSensitive || HIGH_STAKES_DOMAINS.includes(d));
   reviewers.push(...securityReviewersFor(securityDomains, reviewerModel));
+  ensureSecurityFloor(reviewers, hasSensitive, reviewerModel);
 
   // Backend/service work: ONE grouped correctness reviewer (data-integrity + reliability
   // + API-contract), distinct from the security reviewer. On both standard and critical.

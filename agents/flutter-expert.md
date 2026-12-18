@@ -1,6 +1,7 @@
 ---
 id: flutter-expert
-model: sonnet
+model: opus
+description: Flutter/Dart specialist for widgets, state management, platform channels and app structure. Building a whole screen from a spec goes to mobile-screen-builder; React Native goes to react-native-expert.
 category: agent
 tags: [flutter, dart, riverpod, bloc, material3, cupertino, impeller, cross-platform]
 capabilities:

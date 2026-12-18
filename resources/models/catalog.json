@@ -1,0 +1,27 @@
+{
+  "providers": {
+    "claude": { "base": true, "adapter": "claude-cli" },
+    "codex": { "adapter": "codex-app-server", "aliases": ["gpt"], "reservePercent": 80, "freeTiers": ["free"],
+      "paidTiers": ["plus", "pro", "prolite", "business"], "usageTiers": ["self_serve_business_usage_based", "enterprise_cbp_usage_based"] },
+    "gemini": { "adapter": "gemini-acp", "reservePercent": 80, "freeTiers": ["free-tier"] },
+    "kimi": { "declaredRoute": true }
+  },
+  "families": {
+    "opus": { "provider": "claude" },
+    "sonnet": { "provider": "claude" },
+    "fable": { "provider": "claude" },
+    "haiku": { "provider": "claude" },
+    "sol": { "provider": "codex", "pattern": "^gpt-(\\d+(?:\\.\\d+)*)-sol$" },
+    "astra": { "provider": "codex", "pattern": "^gpt-(\\d+(?:\\.\\d+)*)-astra$" },
+    "carbon": { "provider": "gemini", "pattern": "^gemini-(\\d+(?:\\.\\d+)*)-carbon$" },
+    "neon": { "provider": "gemini", "pattern": "^gemini-(\\d+(?:\\.\\d+)*)-neon$" },
+    "hydrogen": { "provider": "gemini", "pattern": "^gemini-(\\d+(?:\\.\\d+)*)-hydrogen$" }
+  },
+  "roles": {
+    "reviewer": { "access": "read", "models": ["sol:high", "carbon:high"], "claudeDefault": "opus:high", "domains": ["mobile", "backend-data"] },
+    "thirdReviewer": { "access": "read", "models": [], "claudeDefault": null },
+    "planCritic": { "access": "read", "models": ["astra:high", "carbon:high"], "claudeDefault": "opus:high" },
+    "researcher": { "access": "none", "models": ["neon:high"], "claudeDefault": "sonnet:high" },
+    "implementer": { "access": "write", "models": ["sol:high"], "claudeDefault": "sonnet:high" }
+  }
+}

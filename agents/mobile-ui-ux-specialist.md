@@ -1,6 +1,7 @@
 ---
 id: mobile-ui-ux-specialist
-model: sonnet
+model: opus
+description: Mobile UI and UX specialist for platform conventions (HIG, Material 3), layout, touch interaction and native feel. Use for mobile interface design; web interfaces go to web-ui-ux-specialist.
 category: agent
 tags: [ui, ux, design, ios-hig, material-design, responsive, gestures, dark-mode]
 capabilities:

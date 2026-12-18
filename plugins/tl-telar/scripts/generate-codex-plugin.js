@@ -211,6 +211,13 @@ function collectSkillSources() {
     sources.push({ file, sourceType: 'skill' });
   }
 
+  // Skills with a folder of their own: skills/<name>/SKILL.md. The group folders below hold no SKILL.md themselves.
+  const skillsDir = path.join(ROOT, 'skills');
+  for (const entry of fs.readdirSync(skillsDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    const skillFile = path.join(skillsDir, entry.name, 'SKILL.md');
+    if (entry.isDirectory() && fs.existsSync(skillFile)) sources.push({ file: skillFile, sourceType: 'skill-folder', fallbackName: entry.name });
+  }
+
   const blueprintsDir = path.join(ROOT, 'skills', 'blueprints');
   for (const file of collectMarkdownFiles(blueprintsDir, (name) => name !== 'README.md' && !name.startsWith('_'))) {
     sources.push({ file, sourceType: 'blueprint', namePrefix: 'blueprint-' });
@@ -319,14 +326,32 @@ function copySkillSupportFiles(sourceFile, targetDir) {
   }
 }
 
+// The commands that must know their host. --apply and --revert start no model and take no --host.
+// tests/workflow/codex-package.test.js checks this line against the source text, without running this file.
+const HOST_COMMANDS = /^(node "\$S\/tl-telar-(?:model-(?:ask|write|review)|review-select)\.js")(?! --(?:host|apply|revert)\b)/gm;
+
+/**
+ * The text of a skill with its own folder. Codex sets CLAUDE_PLUGIN_ROOT for hooks only, so the path is written
+ * from the skill folder. What is different on Codex stands in references/codex.md of the skill and comes first.
+ */
+function skillFolderBody(source, body) {
+  const codexFile = path.join(path.dirname(source.file), 'references', 'codex.md');
+  const onCodex = fs.existsSync(codexFile) ? `${readText(codexFile).trim()}\n\n` : '';
+  return onCodex + body.trim().replaceAll('${CLAUDE_PLUGIN_ROOT}', '<folder of this SKILL.md>/../..').replace(HOST_COMMANDS, '$1 --host codex');
+}
+
 function buildSkill(source) {
   const content = readText(source.file);
   const frontmatter = parseFrontmatter(content);
   const name = sourceName(source, frontmatter);
   const sourceFile = relativeSource(source.file);
   const description = descriptionFor(content, frontmatter, name, source.sourceType);
-  const body = stripFrontmatter(content).trimEnd();
-  const compatibilityNotes = codexCompatibilityNotes(source, name);
+  const ownFolder = source.sourceType === 'skill-folder';
+  const text = stripFrontmatter(content).trimEnd();
+  const body = ownFolder ? skillFolderBody(source, text) : text;
+  const compatibilityNotes = ownFolder
+    ? ['- Generated from the Telar source; `<folder of this SKILL.md>` in the text below stands for the folder that holds this file.']
+    : codexCompatibilityNotes(source, name);
 
   const output = [
     '---',
