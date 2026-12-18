@@ -149,9 +149,23 @@ node scripts/tl-telar-wu-scheduler.js \
     <p>A 3-file state model under <code>.tl-telar/</code> (plan, project-context, execution-state) lets the orchestrator survive compaction and cross-session restarts. A SessionStart hook re-primes context automatically; <code>/tl-telar:resume</code> restores an in-progress run after confirming the resume position.</p>
     <p>Recovery is scheduler-driven: <code>execution-state.md</code> records every active WU with its own phase and retry count (up to <code>max_parallel_wus</code> at once), and each snapshot doubles as the resume journal. On resume the orchestrator re-runs the scheduler against that snapshot to reconstruct the ready frontier from scratch — completed WUs are skipped, and any WU left <code>IN-PROGRESS</code> by a crashed session is reclaimed (reset to <code>PENDING</code> or escalated), so a crash frees its files instead of wedging the run.</p>
 
-    <h2>External AI delegation <span style="color:var(--text-faint);font-weight:400">(Phase β/γ — disabled by default)</span></h2>
-    <p>Optional adapters can delegate implementation or review to external models (Codex, Gemini) with a budget circuit breaker ($1/task, $10/session) and fail-closed behavior. Cross-model review enforces that the model which wrote a diff never reviews it. Enable per-adapter in <code>.tl-telar/external-tools.yaml</code>; check status with <code>/tl-telar:external-tools-health</code>.</p>
+    <h2>External AI delegation <span style="color:var(--text-faint);font-weight:400">(optional — disabled by default)</span></h2>
+    <p>Optional adapters can delegate implementation or review to external models (Codex, Gemini) with a budget circuit breaker ($1/task, $10/session) and fail-closed behavior. Cross-model review enforces that the model which wrote a diff never reviews it. Enable per-adapter in <code>.tl-telar/external-tools.yaml</code>; that alone opens nothing, the provider must also be on in <code>~/.telar/models.json</code> and allowed in the project's <code>.tl-telar/models.json</code>. Check status with <code>/tl-telar:external-tools-health</code>.</p>
     <div class="callout"><strong>Separate from Codex plugin support.</strong> The Codex plugin is installed with <code>codex plugin marketplace add zekiyugnak/telar-framework --ref develop</code> and makes Telar available inside Codex as <code>@tl-telar</code>. External AI delegation is an optional orchestration feature and must be enabled separately in <code>.tl-telar/external-tools.yaml</code>.</div>
+
+    <p>The light flow (the <code>telar-flow</code> skill) and this layer share one provider setting, <code>~/.telar/models.json</code> plus the project's <code>.tl-telar/models.json</code> (see <a href="configuration.html#model-providers">Configuration</a>), and these scripts in <code>scripts/</code>:</p>
+    <table class="t">
+      <thead><tr><th>Script</th><th>Purpose</th></tr></thead>
+      <tbody>
+        <tr><td><code>tl-telar-models.js</code></td><td><code>check</code> prints which providers are on, ready, and which Claude model takes over.</td></tr>
+        <tr><td><code>tl-telar-model-run.js</code></td><td>Shared runner: sign-in, plan and quota checks, run records in <code>.tl-telar/runs/</code>, <code>fallback</code> to Claude.</td></tr>
+        <tr><td><code>tl-telar-model-review.js</code></td><td>Read-only review of one change by an external model; <code>--resume</code>.</td></tr>
+        <tr><td><code>tl-telar-review-select.js</code></td><td>Reviewers and rubrics by risk and writer family.</td></tr>
+        <tr><td><code>tl-telar-model-ask.js</code></td><td>Research (question only) and plan critique (plan file, needs <code>read</code>).</td></tr>
+        <tr><td><code>tl-telar-model-write.js</code></td><td>Sol writes code in a copy; <code>--apply</code> and <code>--revert</code>. Off by default; needs <code>write</code>.</td></tr>
+        <tr><td><code>tl-telar-runs.js</code></td><td>Summary of the external runs and their quota.</td></tr>
+      </tbody>
+    </table>
 
     <h2>Authoring inputs for orchestrate</h2>
     <p><code>/tl-telar:orchestrate</code> accepts three input modes:</p>
@@ -180,7 +194,7 @@ node scripts/tl-telar-wu-scheduler.js \
 </main>
 
 <footer><div class="wrap fl">
-  <span>Telar v0.19.0 — MIT © 2026 Zeki Yugnak</span>
+  <span>Telar v0.20.0 — MIT © 2026 Zeki Yugnak</span>
   <span><a href="https://github.com/zekiyugnak/telar-framework">GitHub</a> · <a href="index.html">Docs home</a></span>
 </div></footer>
 

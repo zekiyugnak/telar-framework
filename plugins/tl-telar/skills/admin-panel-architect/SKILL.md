@@ -1,6 +1,6 @@
 ---
 name: "admin-panel-architect"
-description: "Architecture specialist for internal admin and operator panels built on Vite, React 19, TypeScript, Tailwind v4 with shadcn/ui, and Supabase — deployed as a pure static SPA with no server-side rendering and no privileged"
+description: "Architects internal admin panels as static Vite + React SPAs on Supabase, using TanStack Router/Query/Table or Refine. Use for admin panels; public sites go to astro-web-expert, Next.js consoles to nextjs-web-expert."
 source_type: "agent"
 source_file: "agents/admin-panel-architect.md"
 ---

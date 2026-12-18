@@ -1,7 +1,7 @@
 # Telar
 
 > **The agentic engineering framework** — plan, build, review, and ship, with agents.
-> By Zeki Yugnak · v0.19.0 — 51 agents, 134 skills, 24 commands, 5 hooks, 7 rules, 36 scripts
+> By Zeki Yugnak · v0.20.0 — 51 agents, 135 skills, 24 commands, 6 hooks, 7 rules, 48 scripts
 
 Telar is a multi-agent engineering framework for Claude Code, Codex, and Pi that takes a feature from idea to production — orchestrated planning, adversarial review gates, a persistent knowledge base, cross-model verification, and a new OKF domain-knowledge layer. It spans cross-platform apps end to end: **mobile** (**React Native** & **Flutter**) with deep native integration, **web** (**Astro**, **Next.js**/Tailwind/shadcn, **Vite**/TanStack admin panels), **Rust** service layers, and **desktop** — with stack-aware orchestration, reviewers, and rubrics across every domain.
 
@@ -25,6 +25,7 @@ The full reference — every agent, skill, command, and rule, plus the orchestra
 | [Orchestration](https://zekiyugnak.github.io/telar-framework/orchestration.html) | The opt-in pipeline, in depth |
 | [Examples](https://zekiyugnak.github.io/telar-framework/examples.html) | End-to-end command flows |
 | [Configuration](https://zekiyugnak.github.io/telar-framework/configuration.html) | All config keys — `.tl-telar-thresholds.json` and `external-tools.yaml` (incl. `cc_features`) |
+| [Pi guide](docs/pi.md) | Light, Orchestrate, role and recipe configuration, and live-provider limits |
 | [Third-party](third-party/README.md) | Vendored design skills, reference-only tools (brand-identity, Awwwards MCP) and the oil-ui warning; provenance in [`SOURCES.md`](third-party/SOURCES.md) |
 
 ## Installation
@@ -74,13 +75,23 @@ If you already have a user-level Codex skill with the same name, prefer `@tl-tel
 
 Codex plugin installation is separate from the optional `adapters.codex` entry in `.tl-telar/external-tools.yaml`. The plugin loads Telar into Codex; the adapter lets Telar delegate selected orchestration work to the Codex CLI when explicitly enabled.
 
+**Roles and review on Codex (experimental, not yet tried in a live Codex session).** Claude Code is the main host. On Codex the `$telar-flow` skill follows the same flow:
+
+- The scripts only know that Codex is the host when they get `--host codex`; the commands in the `$telar-flow` skill contain it. With it, the select, ask, write and review scripts do not start GPT models a second time through the Codex CLI: GPT works through Codex's own agents, and it never counts as an independent reviewer of code that GPT wrote. Opus reviews that code. Without `--host codex` the scripts behave as they do on Claude Code. The `$orchestrate` workflow does not use this option.
+- Opus runs through `claude -p`, only with a confirmed claude.ai subscription login (`claude auth login`) and a positive report that usage credits are off. API keys are not passed on. If subscription or credits status cannot be confirmed, the review stops before sending content.
+- Claude must read the change. A review in which it did not open the patch counts as an error, and refused reads are listed as warnings.
+- Inside Claude Code `--host codex` is refused. An editor terminal with the Claude Code extension counts as inside, so start Codex from another terminal.
+- On this review route, Claude is the base reviewer. It needs no entry in `~/.telar/models.json` or permission in the project's `.tl-telar/models.json`. Optional external providers are off until you enable and authorize them.
+- The review command needs the network and the Claude login, so Codex has to run it outside its sandbox, which needs your approval.
+- The short flow reminder is a plugin hook. Codex does not run plugin hooks until you have reviewed and trusted them with `/hooks`. Without that, `$telar-flow` still works.
+
 ### Pi
 
 Install from GitHub with Pi 1.8.0 or later:
 
 ```bash
 # Stable release
-pi install git:github.com/zekiyugnak/telar-framework@v0.19.0
+pi install git:github.com/zekiyugnak/telar-framework@v0.20.0
 ```
 
 For the development channel after Pi support has landed in `develop`:
@@ -89,7 +100,41 @@ For the development channel after Pi support has landed in `develop`:
 pi install git:github.com/zekiyugnak/telar-framework@develop
 ```
 
-Start a new Pi session (or run `/reload`) from your project root and verify with `/telar-status`. Configure native Codex and Gemini in Pi, then run `/telar-orchestrate <request>` or `/telar-review-plan docs/PLAN.md`. Use `/telar-resume` for a paused run. Pi never uses Claude or external model CLI runners. See the [Pi guide](docs/pi.md) for prerequisites and limits, and the [verification contract](docs/workflow-v2-evidence.md) for declared test and browser proof.
+Start Pi from your project root (or run `/reload`). Sign in with `/login openai-codex`, select a native Codex model with `/model` (start with the newest available Sol), and check `/telar-status`. Your active model supervises. ChatGPT OAuth is required, but it does not prove your billing plan. Telar commands on Pi do not use Claude or API keys.
+
+**Light** is the default: recipes guide work and local checks without starting orchestration. **Orchestrate** is explicit: `/telar-orchestrate <request>` runs the gated workflow and `/telar-resume` continues an incomplete run. `.tl-telar/pi-roles.json` keeps exact `provider/model` choices, and `.tl-telar/workflow-recipes.json` defines named recipes from registered steps. Difficulty and risk are separate.
+
+For Codex-written work, independent review needs authorized Gemini through `agy` **and** proof of its active subscription route. The current adapter cannot provide that proof; Telar sends no content to it. Light reports missing independent review, and Orchestrate blocks without the required independent gates. Pi is experimental: scripted stand-ins do not establish live end-to-end Orchestrate success. See the [Pi guide](docs/pi.md) and [verification contract](docs/workflow-v2-evidence.md).
+
+## Configure external model providers
+
+These settings control external provider dispatch, not the active native model in Codex or Pi. Claude is the base provider for the Claude Code and Codex review workflow; it is not a Pi route. Other external providers (Codex, Gemini, Kimi) are off until enabled, and project files require project authorization. Two files do this:
+
+| File | Who writes it | What it holds |
+|------|---------------|---------------|
+| `~/.telar/models.json` | you | `enabled`, plan ids that are paid (`paidTiers`), the quota reserve (`reservePercent`), the program path (`program`), and `roles` |
+| `<project>/.tl-telar/models.json` | you, per project; git must ignore it | `allow` (`read` for review and plan critique, `write` for code writing), `allowFreePlan`, optional `roles` |
+
+Minimal example for Codex (review only):
+
+```json
+// ~/.telar/models.json
+{ "providers": { "codex": { "enabled": true } } }
+
+// <project>/.tl-telar/models.json
+{ "allow": { "codex": ["read"] } }
+```
+
+For the external Codex adapter, sign in with `codex login` on a supported ChatGPT plan. The subscription runner does not pass API keys. `node scripts/tl-telar-models.js check` shows why an external provider is not ready and the Claude fallback for the Claude-based workflow. On Pi, use `/telar-status`; there is no Claude or paid API fallback.
+
+What to know before you turn something on:
+
+- Sol and the other Codex models can read files outside the project, and what they read goes to OpenAI. Codex allow rules (`*.rules`) make writing refuse to start and let a review run commands outside the sandbox, so do not give Codex code from outsiders.
+- On the separate Claude Code and Codex routes, a free Gemini plan is treated as a place where the provider may read your code. Sending review code there requires `allowFreePlan`. Pi and the plan critic do not accept `allowFreePlan`.
+- `reservePercent` keeps the last part of a quota for risky work (default 80). `100` removes that reserve.
+- Not tried live: Sol writing with this code, `claude -p` from Codex, a paid Gemini plan, and Gemini web reads. Linux was not tried locally.
+
+The details are in [docs/configuration.md](docs/configuration.md).
 
 ## Quick start
 
@@ -107,11 +152,11 @@ See the [command reference](https://zekiyugnak.github.io/telar-framework/command
 ## Highlights
 
 - **51 specialized agents** — mobile & native platform experts, native bridges, architecture, security, testing, release, orchestration; a full web stack (Astro/Next.js/Vite-TanStack plus a framework-agnostic React expert and web security/performance/accessibility specialists); Rust services; and desktop (Electron/Tauri).
-- **134 skills** — reusable reference modules, decision frameworks, and ready-to-use feature blueprints for React Native, Flutter, the web stack, and Rust services, plus 7 vendored third-party design skills.
+- **135 skills** — reusable reference modules, decision frameworks, and ready-to-use feature blueprints for React Native, Flutter, the web stack, and Rust services, plus 7 vendored third-party design skills.
 - **🆕 Third-party design skills (new)** — pinned, MIT-licensed copies of [dimensional-drawing](https://github.com/enesozturk/dimensional-drawing) (component spec sheets / redlines, optional motion film) and [design.how](https://github.com/arla6ka/design.how) (extract, audit, document and review a design system in a shipped web app), plus install notes for brand-identity, Awwwards MCP and a warning on oil-ui. See [`third-party/README.md`](third-party/README.md) and the provenance manifest [`third-party/SOURCES.md`](third-party/SOURCES.md).
 - **Two-stage review gates** — requirement compliance and code quality, with adversarial and collaborative reviewers.
 - **🆕 Risk-tiered review (new)** — rigor is front-loaded into the plan (mandatory `data_contracts`/`edge_cases`/`test_plan` per Work Unit, enforced by the plan gate), so implementation review stays fast. The per-WU adversarial roster scales with each WU's `risk_tier` — `trivial`→Code-only, `standard`→Code+Maintainability (UI a11y/perf handled by CI lenses), `critical`→full roster + up-front design gate + human checkpoint. A sensitive-path Security floor (auth/token/payment/migration/…) is never droppable by tier, retries re-review incrementally (sticky-pass), and cross-model review stays always-on when configured.
-- **Orchestrated mode (opt-in)** — design + plan review gates, a 4-phase IMPLEMENT/VALIDATE/REVIEW/COMMIT loop, and blocking quality gates. Independent Work Units run in parallel — a pure readiness scheduler dispatches concurrent WUs whose dependencies are met and file scopes are disjoint (bounded by `execution.max_parallel_wus`). The orchestrator honors your git policy and never auto-commits.
+- **Orchestrated mode (opt-in)** — design + plan review gates, a 4-phase IMPLEMENT/VALIDATE/REVIEW/COMMIT loop, and blocking quality gates. Where parallel execution is supported, a readiness scheduler dispatches concurrent WUs whose dependencies are met and file scopes are disjoint (bounded by `execution.max_parallel_wus`). Pi runs work units sequentially. The orchestrator honors your git policy and never auto-commits.
 - **Persistent knowledge base** — typed JSONL facts captured via `/tl-telar:self-reflect` and re-primed into context each session.
 - **🆕 OKF knowledge layer (new)** — optional support for the [Open Knowledge Format](https://github.com/GoogleCloudPlatform/knowledge-catalog): a `docs/knowledge/` domain-knowledge bundle agents consult (orientation) before touching a table or schema, while ADRs and the schema spec stay the source of truth. Produced and kept healthy by the `okf-knowledge-curator` agent and the `okf-knowledge-authoring` skill; a no-op in projects without a bundle.
 - **Optional external AI** — Codex/Gemini adapters with a budget circuit breaker and cross-model review (disabled by default).
@@ -132,7 +177,7 @@ See the [command reference](https://zekiyugnak.github.io/telar-framework/command
 | Directory | Contents |
 |-----------|----------|
 | `agents/` | 51 agent definitions |
-| `skills/` | 134 skill modules (incl. `blueprints/`, `orchestration/` and vendored `third-party/`) |
+| `skills/` | 135 skill modules (incl. `blueprints/`, `orchestration/` and vendored `third-party/`) |
 | `commands/` | 24 slash commands |
 | `rules/` | 7 always-on rules |
 | `hooks/` | Session and pre-build hooks |

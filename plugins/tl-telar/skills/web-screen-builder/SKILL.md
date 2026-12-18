@@ -1,6 +1,6 @@
 ---
 name: "web-screen-builder"
-description: "Orchestrates the end-to-end construction of web routes and pages — from specification through routing, data wiring, shadcn composition, state coverage, and browser verification — across TanStack Router SPAs, Astro sites,"
+description: "Builds complete web routes and pages from a spec (TanStack Router, Astro or Next) - routing, data wiring, state coverage, browser check. Use to implement a whole web screen; mobile screens go to mobile-screen-builder."
 source_type: "agent"
 source_file: "agents/web-screen-builder.md"
 ---

@@ -1,6 +1,6 @@
 ---
 name: "web-design-system-architect"
-description: "Owns the web design system for a Tailwind v4 (`@tailwindcss/vite`) + shadcn/Radix codebase: the `@theme` token layer wired to CSS custom properties, light/dark scheme swaps, shadcn theming, and — critically — a **single "
+description: "Owns the web design system - Tailwind v4 @theme tokens, CSS variables, shadcn theming, dark mode, whitelabel themes and the shared web/Flutter token source. Use for web tokens; mobile uses mobile-design-system-architect."
 source_type: "agent"
 source_file: "agents/web-design-system-architect.md"
 ---

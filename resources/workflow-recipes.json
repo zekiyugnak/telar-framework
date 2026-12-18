@@ -1,0 +1,15 @@
+{
+  "bug": { "write": true, "steps": ["understand", "reproduce", "root-cause", "fix", "verify", "review", "report"] },
+  "hotfix": { "write": true, "steps": ["contain", "verify", "review", "release-approval", "permanent-fix"] },
+  "feature": { "write": true, "steps": ["understand", "plan", "approval", "build", "verify", "review", "report"] },
+  "planning": { "write": false, "steps": ["goal", "options", "plan", "critique", "approval"] },
+  "research": { "write": false, "steps": ["question", "sources", "options", "recommendation", "owner-decides"] },
+  "review": { "write": false, "steps": ["scope", "inspect", "prove-findings", "report"] },
+  "refactor": { "write": true, "steps": ["understand", "characterize", "plan", "build", "verify", "review", "report"] },
+  "test": { "write": true, "steps": ["scope", "characterize", "build", "verify", "review", "report"] },
+  "docs": { "write": true, "steps": ["scope", "inspect", "build", "verify", "review", "report"] },
+  "dependencies": { "write": true, "steps": ["inspect", "plan", "approval", "build", "verify", "review", "report"] },
+  "migration": { "write": true, "steps": ["understand", "plan", "approval", "build", "verify", "review", "report"] },
+  "recovery": { "write": true, "steps": ["understand", "contain", "root-cause", "fix", "verify", "review", "report"] },
+  "release": { "write": true, "steps": ["inspect", "plan", "approval", "build", "verify", "review", "release-approval", "report"] }
+}

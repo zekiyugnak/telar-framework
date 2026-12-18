@@ -196,6 +196,113 @@ for (const p of ['src/lib/token-store.ts', 'src/PaymentForm.tsx', 'src/hooks/use
     'a plain Button component is not sensitive');
 }
 
+// REGRESSION: with NO default domain, a sensitive path that matches no domain rule
+// (plain .ts under lib/auth/) used to yield no Security reviewer at all. The floor
+// must fall back to the general (domain-agnostic) security rubric on every tier.
+for (const tier of ['trivial', 'standard', 'critical']) {
+  const r = resolveRoster(['lib/auth/session.ts'], null, { riskTier: tier });
+  const sec = r.reviewers.filter((x) => x.role === 'Security');
+  assert.equal(sec.length, 1, `${tier}: sensitive path without a domain must get exactly one Security reviewer`);
+  assert.equal(sec[0].reviewer_key, 'general-security');
+  assert.equal(sec[0].rubric, 'resources/rubrics/orchestration/general-security-adversarial-rubric.md');
+  assert.equal(sec[0].model, 'opus');
+}
+{
+  // Same through the CLI default (no --default-domain flag).
+  const { execFileSync } = require('node:child_process');
+  const path = require('node:path');
+  const out = JSON.parse(execFileSync('node',
+    [path.join(__dirname, '../../scripts/tl-telar-reviewer-roster.js'), '--risk-tier', 'trivial', 'lib/auth/session.ts'],
+    { encoding: 'utf8' }));
+  assert.ok(out.reviewers.some((x) => x.role === 'Security'), 'CLI: trivial sensitive path must get Security');
+}
+// The general rubric file the resolver points at must exist.
+{
+  const fs = require('node:fs');
+  const path = require('node:path');
+  assert.ok(fs.existsSync(path.join(__dirname, '../../resources/rubrics/orchestration/general-security-adversarial-rubric.md')));
+}
+// A domain-specific Security reviewer is NOT duplicated by the general fallback.
+{
+  const k = keys(std(['admin/features/auth/Login.tsx'], 'web'));
+  assert.ok(!k.includes('general-security'), 'general fallback only when no domain security reviewer exists');
+  const k2 = keys(triv(['src/lib/token-store.ts'], 'web'));
+  assert.ok(!k2.includes('general-security'));
+}
+// Non-sensitive path with no domain: unchanged (Code only at trivial).
+assert.deepEqual(keys(triv(['lib/util/format.ts'], null)), ['code']);
+
+// SENSITIVE_RE coverage: underscore separators, plurals, long forms, acronym-led
+// PascalCase. Each must trip the floor on every tier, with and without a default domain.
+for (const p of [
+  'lib/auth_service.dart', 'lib/auth_session.ts', 'lib/user_session.ts', 'lib/tokens.ts',
+  'lib/sessions/index.ts', 'lib/payments/stripe.ts', 'src/authentication.ts',
+  'src/authorization/policy.ts', 'src/secrets.ts', 'src/credentials.ts',
+  'src/APIToken.ts', 'src/JWTVerifier.ts',
+]) {
+  for (const [tier, fn] of [['trivial', triv], ['standard', std], ['critical', crit]]) {
+    for (const dd of [null, 'web']) {
+      const r = fn([p], dd);
+      assert.ok(r.reviewers.some((x) => x.role === 'Security'),
+        `${p} (${tier}, default-domain=${dd}) must get a Security reviewer`);
+    }
+  }
+}
+
+// Negative: whole-word matching is kept. These must NOT trip the floor (trivial = Code only).
+// `author`/`oracle` (substring of auth/acl) and `tokenizer`/`authority`/`secretary`
+// are different words. `design`, `signature`, `signal`, `blog_index` contain sign/log/in
+// only as substrings. Design tokens (visual design tokens, not auth tokens) are excluded:
+// see the dedicated block below. Before the plural form `tokens` was added to the matcher,
+// `design-tokens.ts` did NOT match (`\btoken\b` vs "tokens"), so excluding design tokens
+// keeps that old behavior instead of regressing it.
+for (const p of ['src/author.ts', 'src/oracle.ts', 'src/tokenizer.ts', 'src/authority.ts',
+  'src/authors/list.ts', 'src/secretary.ts', 'src/discharge.ts', 'src/recharger.ts', 'src/Sessionless.ts',
+  'src/design.ts', 'src/signature.ts', 'src/signal.ts', 'src/blog_index.ts', 'src/catalog_index.ts']) {
+  assert.deepEqual(keys(triv([p], null)), ['code'], `${p} must not trip the sensitive floor`);
+}
+
+// B4: sign-in / sign-up / log-in / OAuth2 / Auth0 / JWTs spellings are sensitive.
+for (const p of ['lib/screens/sign_in_screen.dart', 'src/SignInScreen.tsx', 'src/pages/SignUp.tsx',
+  'app/sign-in/page.tsx', 'app/sign-up/page.tsx', 'src/LogInForm.tsx', 'src/oauth2.ts',
+  'src/OAuth2Client.ts', 'src/auth0.ts', 'src/JWTs.ts']) {
+  for (const dd of [null, 'web']) {
+    assert.ok(keys(triv([p], dd)).some((x) => x.endsWith('security')), `${p} (dd=${dd}) must be sensitive`);
+  }
+}
+
+// B3: a pathless route-layout segment like `_authenticated` is not sensitive on its own,
+// but anything sensitive inside it still is; visual design tokens are excluded while real
+// token modules stay sensitive.
+// The layout exception covers DIRECTORIES only: `_authenticated.tsx` / `_auth.tsx` are the files
+// where the session check is written, so they stay sensitive (see the positive list below).
+for (const p of ['src/routes/_authenticated/dashboard.tsx',
+  'src/routes/_authenticated/settings/index.tsx',
+  'src/design_tokens.ts', 'src/design-tokens.ts', 'src/theme/tokens.ts', 'src/styles/color-tokens.json',
+  'src/styles/tokens.css', 'src/tokens.scss', 'src/tokens/colors.scss', 'src/designTokens.ts',
+  'src/routes/_unauthenticated/about.tsx', 'app/_authenticated/home.tsx',
+  'src/theme/spacing-tokens.ts', 'src/design/typography_tokens.ts', 'src/design/tokens/index.ts']) {
+  assert.deepEqual(keys(triv([p], null)), ['code'], `${p} must NOT trip the sensitive floor`);
+}
+for (const p of ['src/tokens.ts', 'lib/auth/tokens.ts', 'src/routes/_authenticated/payments.tsx',
+  '_authenticated/payments.tsx', 'src/routes/_authenticated/auth/login.tsx', 'src/theme/auth-tokens.ts',
+  'src/lib/token-store.ts',
+  // the layout exception is ONLY `_authenticated` / `_unauthenticated` / `_auth` under routes|pages|app
+  'lib/_session/x.ts', 'src/_payments/x.ts', 'src/routes/_session/x.ts', 'src/routes/_auth/login.tsx',
+  'src/_auth/x.ts', 'src/_authenticated/x.ts', 'src/routes/_secrets/x.ts',
+  // the design-token exception is ONLY tokens / design-tokens / color|theme|style|... -tokens in a design context
+  'src/design/api-tokens.ts', 'src/theme/access_tokens.dart', 'src/design/refresh-tokens.ts',
+  'src/theme/session-tokens.ts', 'src/tokens/index.ts',
+  // layout FILES carry the session check
+  'src/routes/_authenticated.tsx', 'src/pages/_auth.tsx',
+  // the design-token exception is for the PLURAL `tokens` only; a singular `token` is a credential
+  'themes/acme/src/api/token.ts', 'src/theme/api/token.ts', 'src/features/theme/token/refresh.ts',
+  'lib/theme/token.dart', 'src/design-token.ts', 'src/theme/token.ts', 'src/design/color-token.ts',
+  // `.sql` is checked on the raw path, before any exception
+  'db/theme_tokens.sql', 'supabase/seed/design_tokens.sql', 'db/tokens.sql']) {
+  assert.ok(keys(triv([p], null)).some((x) => x.endsWith('security')), `${p} must stay sensitive`);
+}
+
 // ============================================================================
 // INVARIANTS (tier-independent).
 // ============================================================================

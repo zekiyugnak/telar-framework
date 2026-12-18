@@ -48,4 +48,11 @@ for script in "$ROOT/scripts/tl-telar-external-tools.sh" "$ROOT/plugins/tl-telar
   expect_block external_dispatch_disabled bash "$script" dispatch --task implement --worktree "$TMP"
   [[ ! -e "$TMP/adapter-called" && ! -e .tl-telar/context ]]
 done
-printf 'Pi adapter policy: source and Codex artifact passed\n'
+printf 'runtime: { host: auto }\n' > .tl-telar/external-tools.yaml
+for script in "$ROOT/scripts/tl-telar-external-tools.sh" "$ROOT/plugins/tl-telar/scripts/tl-telar-external-tools.sh"; do
+  auto=(env -u TL_TELAR_HOST -u CODEX_SANDBOX -u CODEX_MODEL -u CLAUDECODE -u CLAUDE_CODE -u CLAUDE_CODE_CHILD_SESSION CODEX_HOME="$TMP/codex-config")
+  [[ $("${auto[@]}" bash "$script" resolve-host) == claude ]] || { echo 'CODEX_HOME is not a host marker' >&2; exit 1; }
+  [[ $("${auto[@]}" CLAUDECODE=1 bash "$script" resolve-host) == claude ]] || { echo 'CODEX_HOME must not override Claude Code detection' >&2; exit 1; }
+  [[ $("${auto[@]}" CODEX_SANDBOX=seatbelt bash "$script" resolve-host) == codex ]] || { echo 'Codex runtime marker was not detected' >&2; exit 1; }
+done
+printf 'Host adapter policy: source and Codex artifact passed\n'

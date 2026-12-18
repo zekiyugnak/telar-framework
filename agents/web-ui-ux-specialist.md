@@ -1,6 +1,7 @@
 ---
 id: web-ui-ux-specialist
-model: sonnet
+model: opus
+description: Designs web UI with shadcn/Radix and Tailwind (Vite + React SPAs) - layout, forms, loading/empty/error states, RTL. Next.js SSR consoles go to nextjs-web-expert, Astro sites to astro-web-expert, mobile UI to mobile-ui-ux-specialist.
 category: agent
 tags: [ui, ux, web, responsive, shadcn, radix, tailwind, forms, i18n, rtl, a11y, states]
 capabilities:

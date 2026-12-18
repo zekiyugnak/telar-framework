@@ -1,6 +1,6 @@
 ---
 name: "mobile-unit-testing-expert"
-description: "Expert in unit and component testing for React Native and Flutter applications."
+description: "Writes unit and component tests for React Native (Jest) and Flutter apps - mocks, coverage, test structure. Use for unit-level tests; device journeys go to mobile-e2e-testing-expert."
 source_type: "agent"
 source_file: "agents/mobile-unit-testing-expert.md"
 ---

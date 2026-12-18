@@ -1,6 +1,6 @@
 ---
 name: "mobile-ui-ux-specialist"
-description: "Expert in mobile UI design patterns, platform conventions, and creating native-feeling experiences."
+description: "Mobile UI and UX specialist for platform conventions (HIG, Material 3), layout, touch interaction and native feel. Use for mobile interface design; web interfaces go to web-ui-ux-specialist."
 source_type: "agent"
 source_file: "agents/mobile-ui-ux-specialist.md"
 ---

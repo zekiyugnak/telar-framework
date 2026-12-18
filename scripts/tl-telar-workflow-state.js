@@ -24,11 +24,13 @@ function snapshot(cwd) {
     const file = path.resolve(root, name);
     const parent = path.dirname(file);
     // Refuse replaced parent directories rather than hash outside the checkout.
-    // A deleted ancestor is safe to represent as absent.
+    // A deleted ancestor is safe to represent as absent. So is an ancestor replaced by a
+    // regular file (ENOTDIR): the tracked path no longer exists, which is a change.
+    const absent = error => error.code === 'ENOENT' || error.code === 'ENOTDIR';
     try { if (fs.realpathSync(parent) !== parent) throw new Error(`Symlinked candidate parent: ${name}`); }
-    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    catch (error) { if (!absent(error)) throw error; }
     let st;
-    try { st = fs.lstatSync(file); } catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+    try { st = fs.lstatSync(file); } catch (error) { if (absent(error)) continue; throw error; }
     if (st.isSymbolicLink()) {
       files[name] = `link:${hash(fs.readlinkSync(file, 'buffer'))}`;
       continue;

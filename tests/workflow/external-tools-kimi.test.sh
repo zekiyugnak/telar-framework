@@ -38,7 +38,9 @@ check "missing status"     unavailable   "$(hf '.status')"
 check "missing version"    not_installed "$(hf '.version')"
 
 # --- extract_kimi_text (sourced, isolated) ---
+# Only the last message is the answer; comments before it would make the JSON unreadable.
 cat > "$TMP/stream.jsonl" <<'EOF'
+{"role":"assistant","content":"Let me read review.md first."}
 {"role":"assistant","tool_calls":[{"type":"function"}]}
 {"role":"tool","content":"Wrote 5 bytes"}
 {"role":"assistant","content":"{\"verdict\":\"FAIL\",\"issues\":[]}"}

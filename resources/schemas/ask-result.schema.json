@@ -1,0 +1,52 @@
+{
+  "description": "What a model answers to tl-telar-model-ask.js. One branch per role; the prompt gets the branch of its own role.",
+  "oneOf": [
+    {
+      "title": "researcher",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["summary", "claims"],
+      "properties": {
+        "summary": { "type": "string", "description": "The answer to the question in a few sentences." },
+        "claims": {
+          "type": "array",
+          "description": "Every factual statement of the answer, one per item.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["text", "source"],
+            "properties": {
+              "text": { "type": "string", "description": "One factual statement." },
+              "source": { "type": ["string", "null"], "description": "The http(s) URL of a page that you read for this statement, or null if you have none." }
+            }
+          }
+        }
+      }
+    },
+    {
+      "title": "planCritic",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["summary", "objections"],
+      "properties": {
+        "summary": { "type": "string", "description": "What the plan wants to do, in one or two sentences." },
+        "objections": {
+          "type": "array",
+          "description": "Real problems of the plan, most important first. Empty if there are none.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["where", "quote", "problem", "scenario", "severity"],
+            "properties": {
+              "where": { "type": "string", "description": "The section or step of the plan." },
+              "quote": { "type": "string", "description": "A short snippet copied exactly from the plan." },
+              "problem": { "type": "string", "description": "What is wrong and why, in one to three sentences." },
+              "scenario": { "type": "string", "description": "A concrete situation in which the plan fails, and what should happen instead." },
+              "severity": { "type": "string", "enum": ["critical", "high", "medium", "low"] }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

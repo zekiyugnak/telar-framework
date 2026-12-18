@@ -65,4 +65,4 @@ The gate orchestrator collects all 3 verdicts and produces a single overall verd
 }
 ```
 
-`overall_verdict` is `PASS` only when ALL 3 reviewer verdicts are `PASS`. Otherwise `FAIL`. `blocking_reviewers` lists which reviewer(s) returned FAIL. `max_iterations_reached` is `true` only when iteration > 3.
+`overall_verdict` is `PASS` only when ALL 3 reviewer verdicts are `PASS`. Otherwise `FAIL`. `blocking_reviewers` lists which reviewer(s) returned FAIL. `max_iterations_reached` is `true` only when `overall_verdict` is `FAIL` and iteration >= 3 (a PASS never escalates).

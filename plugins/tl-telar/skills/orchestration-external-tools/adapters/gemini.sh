@@ -1,88 +1,65 @@
 #!/bin/bash
-# gemini.sh — Google Gemini CLI adapter for external-tools
+# gemini.sh — Gemini adapter for external-tools. Two separate ways:
 #
-# Adapted from dsifry/metaswarm (MIT, (c) 2026 Dave Sifry). See THIRD_PARTY_NOTICES.md.
+#   review     through Telar's shared model runner (Antigravity CLI `agy`, Google account, no API key);
+#              the same bridge as Codex, see codex.sh
+#   implement  the Gemini CLI with an API KEY, so it is PAID BY USE. Off until the owner opts in for this
+#              one tool in ~/.telar/models.json ("paidRouteOptIn": true) and gives the project "write"
+#              permission. Nothing ever falls back to it.
 #
-# Implements: health, implement, review
-# Requires:  gemini CLI (https://github.com/google-gemini/gemini-cli)
+# The implement part is adapted from dsifry/metaswarm (MIT, (c) 2026 Dave Sifry). See THIRD_PARTY_NOTICES.md.
 #
 # Usage:
-#   gemini.sh health
+#   gemini.sh health    [--worktree <path>] [--model <name>]        readiness of the review
+#   gemini.sh review    (options as in codex.sh)
 #   gemini.sh implement --worktree <path> --prompt-file <path> [--context-dir <dir>] [--timeout <secs>] [--attempt <n>]
-#   gemini.sh review   --worktree <path> --rubric-file <path> --spec-file <path> [--timeout <secs>] [--attempt <n>]
 
 set -euo pipefail
 
-# ---------------------------------------------------------------------------
-# Source shared helpers
-# ---------------------------------------------------------------------------
-source "$(cd "$(dirname "$0")" && pwd)/_common.sh"
+# codex.sh also keeps the keys from every child process, git hooks included. Only run_gemini hands one on,
+# and only to the Gemini CLI.
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/codex.sh"
 
-# ---------------------------------------------------------------------------
-# Constants
-# ---------------------------------------------------------------------------
 TOOL_NAME="gemini"
-TOOL_CMD="gemini"
-DEFAULT_MODEL="pro"
+GEMINI_CMD="gemini"
+IMPLEMENT_MODEL="pro"
 
-# =========================================================================
-# health — Preflight check
-# =========================================================================
-cmd_health() {
-  local status="ready"
-  local version="unknown"
-  local auth_valid=false
+# The token use that `gemini --output-format json` reports: stats.models.<name>.tokens with prompt, candidates,
+# thoughts, tool and total. Older shapes go to the vendored reader. 0 means unknown; the dispatcher then
+# records its cap.
+gemini_tokens() {
+  jq -e '[.stats.models[]?.tokens | objects] | select(length > 0)
+    | {input_tokens: (map((.prompt // 0) + (.tool // 0)) | add)} as $in
+    | $in + {output_tokens: ([(map((.candidates // 0) + (.thoughts // 0)) | add), ((map(.total // 0) | add) - $in.input_tokens)] | max)}' \
+    "$1" 2>/dev/null || extract_cost_gemini "$1"
+}
 
-  # Check if gemini binary exists
-  if ! command -v "$TOOL_CMD" >/dev/null 2>&1; then
-    printf '{"tool":"%s","status":"unavailable","version":"not_installed","auth_valid":false,"model":"%s"}\n' \
-      "$TOOL_NAME" "$DEFAULT_MODEL"
-    return 0
-  fi
+# Runs the Gemini CLI in the worktree with a minimal environment and one key. The key travels over file
+# descriptor 3: as an argument of `env` or `timeout` every user of this machine could read it in the process list.
+# The CLI also loads a .env file near the project, but only for variables that are not set yet (read in the source
+# of 0.28.2). So the addresses that the key goes to are set here; an empty Vertex one means Google's own for the region.
+run_gemini() {
+  local stdout_file="$1" stderr_file="$2"; shift 2
+  local clean=(env -i HOME="$HOME" PATH="$PATH" GOOGLE_GEMINI_BASE_URL="https://generativelanguage.googleapis.com/" GOOGLE_VERTEX_BASE_URL="")
+  if [[ -z "${GEMINI_API_KEY:-}" ]]; then clean+=(GOOGLE_APPLICATION_CREDENTIALS="$GOOGLE_APPLICATION_CREDENTIALS"); fi
+  ( cd "$XT_WORKTREE" && \
+    safe_invoke "$XT_TIMEOUT" "$stdout_file" "$stderr_file" "${clean[@]}" \
+      bash -c 'IFS= read -r key <&3 || true; exec 3<&-; if [[ -n "$key" ]]; then export GEMINI_API_KEY="$key"; fi; exec "$@"' _ \
+      "$GEMINI_CMD" "$@" 3< <(printf '%s' "${GEMINI_API_KEY:-}") \
+  )
+}
 
-  # Get version
-  version="$("$TOOL_CMD" --version 2>/dev/null || printf 'unknown')"
-  # Clean up version string — take first line, strip whitespace
-  version="$(printf '%s' "$version" | head -1 | tr -d '\n\r')"
-
-  # Check authentication
-  # Method 1: GEMINI_API_KEY environment variable
-  if [[ -n "${GEMINI_API_KEY:-}" ]]; then
-    auth_valid=true
-  fi
-
-  # Method 2: Google login credentials in ~/.gemini/
-  if [[ -d "${HOME}/.gemini" ]]; then
-    auth_valid=true
-  fi
-
-  # Method 3: Google Application Default Credentials
-  if [[ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" && -f "${GOOGLE_APPLICATION_CREDENTIALS:-}" ]]; then
-    auth_valid=true
-  fi
-
-  # If auth is not valid, mark as unavailable
-  if [[ "$auth_valid" == "false" ]]; then
-    status="unavailable"
-  fi
-
-  # Emit health JSON
-  if command -v jq >/dev/null 2>&1; then
-    jq -n \
-      --arg tool "$TOOL_NAME" \
-      --arg status "$status" \
-      --arg version "$version" \
-      --argjson auth_valid "$auth_valid" \
-      --arg model "$DEFAULT_MODEL" \
-      '{tool: $tool, status: $status, version: $version, auth_valid: $auth_valid, model: $model}'
-  else
-    printf '{"tool":"%s","status":"%s","version":"%s","auth_valid":%s,"model":"%s"}\n' \
-      "$TOOL_NAME" "$status" "$version" "$auth_valid" "$DEFAULT_MODEL"
-  fi
+# What changed in the worktree since the commit $1, committed or not; $2 is `files` (a JSON list) or `stats`.
+# The vendored helpers compare with HEAD and find nothing after the commit below.
+changed_since() {
+  local lines
+  lines="$(git -C "$XT_WORKTREE" -c core.quotePath=false diff --numstat --no-renames "$1" 2>/dev/null)" || lines=""
+  if [[ "$2" == "files" ]]; then jq -Rsc 'split("\n") | map(select(. != "") | split("\t")[2:] | join("\t"))' <<< "$lines"
+  else jq -Rsc 'split("\n") | map(split("\t")) | {additions: (map(.[0] // "0" | tonumber? // 0) | add), deletions: (map(.[1] // "0" | tonumber? // 0) | add)}' <<< "$lines"; fi
 }
 
 # =========================================================================
-# implement — Write code on a worktree branch
+# implement — Write code on a worktree branch (paid by use, opt-in)
 # =========================================================================
 cmd_implement() {
   parse_args "$@"
@@ -105,6 +82,18 @@ cmd_implement() {
     return 1
   fi
 
+  # Absolute, because the program runs in the worktree.
+  XT_WORKTREE="$(CDPATH='' cd -- "$XT_WORKTREE" && pwd)"
+  if [[ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" && "$GOOGLE_APPLICATION_CREDENTIALS" != /* ]]; then
+    GOOGLE_APPLICATION_CREDENTIALS="$PWD/$GOOGLE_APPLICATION_CREDENTIALS"
+  fi
+
+  require_route "$TOOL_NAME" paid implement || return 1
+  if [[ -z "${GEMINI_API_KEY:-}${GOOGLE_APPLICATION_CREDENTIALS:-}" ]]; then
+    printf '{"error_type":"auth","tool":"gemini","detail":"GEMINI_API_KEY is not set; Gemini writes code only with an API key","fallback":"claude"}\n'
+    return 1
+  fi
+
   # Create secure temp directory for output capture
   local tmp_dir
   tmp_dir="$(create_secure_tmp)"
@@ -118,21 +107,17 @@ cmd_implement() {
   # Record start time
   local start_time
   start_time="$(date +%s)"
+  local start_sha
+  start_sha="$(git -C "$XT_WORKTREE" rev-parse --verify --quiet HEAD)" || start_sha="HEAD"
 
-  # Invoke gemini with minimal environment
   local exit_code=0
-  safe_invoke "$XT_TIMEOUT" "$stdout_file" "$stderr_file" \
-    env -i \
-      HOME="$HOME" \
-      PATH="$PATH" \
-      GEMINI_API_KEY="${GEMINI_API_KEY:-}" \
-      GOOGLE_APPLICATION_CREDENTIALS="${GOOGLE_APPLICATION_CREDENTIALS:-}" \
-    "$TOOL_CMD" \
-      --yolo \
-      --output-format json \
-      --model "$DEFAULT_MODEL" \
-      --include-directories "$XT_WORKTREE" \
-      "$prompt_content" \
+  # --yolo approves every tool call. The worktree is only the working directory and not a fence: with an
+  # absolute path the model can still write anywhere that this user can.
+  run_gemini "$stdout_file" "$stderr_file" \
+    --yolo \
+    --output-format json \
+    --model "$IMPLEMENT_MODEL" \
+    "$prompt_content" \
     || exit_code=$?
 
   # Calculate duration
@@ -151,14 +136,11 @@ cmd_implement() {
 
   # Handle errors
   if [[ "$exit_code" -ne 0 ]]; then
-    local error_type
-    error_type="$(classify_error "$exit_code" "$stderr_file")"
-
     local result
     result="$(emit_error \
       "$TOOL_NAME" \
       "implement" \
-      "$DEFAULT_MODEL" \
+      "$IMPLEMENT_MODEL" \
       "$XT_ATTEMPT" \
       "$exit_code" \
       "$stderr_file" \
@@ -179,9 +161,9 @@ cmd_implement() {
 
   branch="$(git -C "$XT_WORKTREE" rev-parse --abbrev-ref HEAD 2>/dev/null || printf '')"
 
-  # Stage all changes and commit
+  # Stage all changes and commit. Quiet, because stdout carries the JSON envelope.
   git -C "$XT_WORKTREE" add -A 2>/dev/null || true
-  git -C "$XT_WORKTREE" commit -m "${TOOL_NAME}: implement (attempt ${XT_ATTEMPT})" --allow-empty 2>/dev/null || true
+  git -C "$XT_WORKTREE" commit -m "${TOOL_NAME}: implement (attempt ${XT_ATTEMPT})" --allow-empty >/dev/null 2>&1 || true
 
   git_sha="$(git -C "$XT_WORKTREE" rev-parse HEAD 2>/dev/null || printf '')"
 
@@ -191,213 +173,32 @@ cmd_implement() {
   if [[ "$scope_clean" -ne 0 ]]; then
     # Re-commit after reverting out-of-scope files
     git -C "$XT_WORKTREE" add -A 2>/dev/null || true
-    git -C "$XT_WORKTREE" commit -m "${TOOL_NAME}: implement (attempt ${XT_ATTEMPT}) — scope-trimmed" --allow-empty 2>/dev/null || true
+    git -C "$XT_WORKTREE" commit -m "${TOOL_NAME}: implement (attempt ${XT_ATTEMPT}) — scope-trimmed" --allow-empty >/dev/null 2>&1 || true
     git_sha="$(git -C "$XT_WORKTREE" rev-parse HEAD 2>/dev/null || printf '')"
   fi
 
   # Extract cost/stats
   local cost
-  cost="$(extract_cost_gemini "$stdout_file")"
+  cost="$(gemini_tokens "$stdout_file")"
 
   local diff_stats
-  diff_stats="$(get_diff_stats "$XT_WORKTREE")"
+  diff_stats="$(changed_since "$start_sha" stats)"
 
   local files_changed
-  files_changed="$(get_changed_files "$XT_WORKTREE")"
+  files_changed="$(changed_since "$start_sha" files)"
 
   # Emit structured JSON output
   local result
   result="$(emit_json \
     "$TOOL_NAME" \
     "implement" \
-    "$DEFAULT_MODEL" \
+    "$IMPLEMENT_MODEL" \
     "$XT_ATTEMPT" \
     "$exit_code" \
     "$branch" \
     "$git_sha" \
     "$files_changed" \
     "$diff_stats" \
-    "$duration" \
-    "$cost" \
-    "$raw_log_file")"
-
-  log_session "$result"
-  printf '%s\n' "$result"
-
-  # Cleanup temp dir
-  rm -rf "$tmp_dir"
-}
-
-# =========================================================================
-# review — Review code changes (sandboxed)
-# =========================================================================
-cmd_review() {
-  parse_args "$@"
-
-  # Validate required arguments
-  if [[ -z "$XT_WORKTREE" ]]; then
-    printf 'Error: --worktree is required for review\n' >&2
-    return 1
-  fi
-  if [[ -z "$XT_RUBRIC_FILE" ]]; then
-    printf 'Error: --rubric-file is required for review\n' >&2
-    return 1
-  fi
-  if [[ -z "$XT_SPEC_FILE" ]]; then
-    printf 'Error: --spec-file is required for review\n' >&2
-    return 1
-  fi
-  if [[ ! -f "$XT_RUBRIC_FILE" ]]; then
-    printf 'Error: rubric file not found: %s\n' "$XT_RUBRIC_FILE" >&2
-    return 1
-  fi
-  if [[ ! -f "$XT_SPEC_FILE" ]]; then
-    printf 'Error: spec file not found: %s\n' "$XT_SPEC_FILE" >&2
-    return 1
-  fi
-  if [[ ! -d "$XT_WORKTREE" ]]; then
-    printf 'Error: worktree directory not found: %s\n' "$XT_WORKTREE" >&2
-    return 1
-  fi
-
-  # Create secure temp directory
-  local tmp_dir
-  tmp_dir="$(create_secure_tmp)"
-  local stdout_file="${tmp_dir}/stdout.json"
-  local stderr_file="${tmp_dir}/stderr.log"
-
-  # Gather git diff from worktree
-  local diff_content
-  diff_content="$(git -C "$XT_WORKTREE" diff HEAD 2>/dev/null || printf '')"
-  if [[ -z "$diff_content" ]]; then
-    # Try diff against parent commit
-    diff_content="$(git -C "$XT_WORKTREE" diff HEAD~1 HEAD 2>/dev/null || printf '')"
-  fi
-
-  # Read rubric and spec
-  local rubric_content
-  rubric_content="$(cat "$XT_RUBRIC_FILE")"
-  local spec_content
-  spec_content="$(cat "$XT_SPEC_FILE")"
-
-  # Build review prompt
-  local review_prompt
-  review_prompt="$(cat <<PROMPT_EOF
-You are a code reviewer. Review the following code changes against the specification and rubric.
-
-## Specification
-${spec_content}
-
-## Review Rubric
-${rubric_content}
-
-## Code Diff
-\`\`\`diff
-${diff_content}
-\`\`\`
-
-## Instructions
-1. Evaluate the diff against the specification and rubric.
-2. For each issue found, provide:
-   - file:line citation
-   - Classification: BLOCKING or WARNING
-   - Description of the issue
-3. Provide a final verdict: PASS or FAIL
-   - FAIL if any BLOCKING issues exist
-   - PASS if only WARNING issues or no issues
-
-Respond in JSON format:
-{
-  "verdict": "PASS|FAIL",
-  "issues": [
-    {
-      "file": "path/to/file",
-      "line": 42,
-      "classification": "BLOCKING|WARNING",
-      "description": "Description of the issue"
-    }
-  ],
-  "summary": "Brief overall assessment"
-}
-PROMPT_EOF
-)"
-
-  # Record start time
-  local start_time
-  start_time="$(date +%s)"
-
-  # Invoke gemini in sandbox mode
-  local exit_code=0
-  safe_invoke "$XT_TIMEOUT" "$stdout_file" "$stderr_file" \
-    env -i \
-      HOME="$HOME" \
-      PATH="$PATH" \
-      GEMINI_API_KEY="${GEMINI_API_KEY:-}" \
-      GOOGLE_APPLICATION_CREDENTIALS="${GOOGLE_APPLICATION_CREDENTIALS:-}" \
-    "$TOOL_CMD" \
-      --sandbox \
-      --output-format json \
-      --model "$DEFAULT_MODEL" \
-      "$review_prompt" \
-    || exit_code=$?
-
-  # Calculate duration
-  local end_time
-  end_time="$(date +%s)"
-  local duration=$(( end_time - start_time ))
-
-  # Save raw output to log directory
-  mkdir -p "$LOG_DIR"
-  local log_timestamp
-  log_timestamp="$(date +%Y%m%dT%H%M%S)"
-  local raw_log_file="${LOG_DIR}/${TOOL_NAME}-review-${log_timestamp}.json"
-  if [[ -f "$stdout_file" ]]; then
-    cp "$stdout_file" "$raw_log_file"
-  fi
-
-  # Handle errors
-  if [[ "$exit_code" -ne 0 ]]; then
-    local result
-    result="$(emit_error \
-      "$TOOL_NAME" \
-      "review" \
-      "$DEFAULT_MODEL" \
-      "$XT_ATTEMPT" \
-      "$exit_code" \
-      "$stderr_file" \
-      "$duration" \
-      "$raw_log_file")"
-
-    log_session "$result"
-    printf '%s\n' "$result"
-
-    # Cleanup temp dir
-    rm -rf "$tmp_dir"
-    return 1
-  fi
-
-  # Extract cost
-  local cost
-  cost="$(extract_cost_gemini "$stdout_file")"
-
-  # For review, get branch/sha from the worktree being reviewed
-  local branch=""
-  local git_sha=""
-  branch="$(git -C "$XT_WORKTREE" rev-parse --abbrev-ref HEAD 2>/dev/null || printf '')"
-  git_sha="$(git -C "$XT_WORKTREE" rev-parse HEAD 2>/dev/null || printf '')"
-
-  # Emit structured JSON output
-  local result
-  result="$(emit_json \
-    "$TOOL_NAME" \
-    "review" \
-    "$DEFAULT_MODEL" \
-    "$XT_ATTEMPT" \
-    "$exit_code" \
-    "$branch" \
-    "$git_sha" \
-    "[]" \
-    '{"additions": 0, "deletions": 0}' \
     "$duration" \
     "$cost" \
     "$raw_log_file")"
@@ -417,34 +218,27 @@ shift || true
 
 case "$command" in
   health)
-    cmd_health
+    bridge_health "$@"
     ;;
   implement)
     cmd_implement "$@"
     ;;
   review)
-    cmd_review "$@"
+    bridge_review "$@"
     ;;
   *)
     cat <<USAGE
 Usage: $(basename "$0") <command> [options]
 
 Commands:
-  health      Check if Gemini CLI is installed and authenticated
-  implement   Run Gemini to implement code in a worktree
-  review      Run Gemini to review code changes (sandboxed)
+  health      Check whether this project can get a Gemini review
+  review      Review a change through Telar's shared runner (no API key); options as in codex.sh
+  implement   Write code with the Gemini CLI and GEMINI_API_KEY. Paid by use; needs the owner's opt-in
 
 Options (implement):
   --worktree <path>       Path to the git worktree (required)
   --prompt-file <path>    Path to the prompt file (required)
   --context-dir <dir>     Restrict changes to this directory
-  --timeout <seconds>     Command timeout (default: 300)
-  --attempt <n>           Attempt number (default: 1)
-
-Options (review):
-  --worktree <path>       Path to the git worktree (required)
-  --rubric-file <path>    Path to the review rubric (required)
-  --spec-file <path>      Path to the task specification (required)
   --timeout <seconds>     Command timeout (default: 300)
   --attempt <n>           Attempt number (default: 1)
 USAGE
